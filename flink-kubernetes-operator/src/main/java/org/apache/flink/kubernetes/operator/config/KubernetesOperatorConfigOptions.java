@@ -600,6 +600,30 @@ public class KubernetesOperatorConfigOptions {
                     .defaultValue(LeaderElectionConfiguration.RETRY_PERIOD_DEFAULT_VALUE)
                     .withDescription("Leader election retry period.");
 
+    @Documentation.Section(SECTION_SYSTEM)
+    public static final ConfigOption<Integer> OPERATOR_RECONCILIATION_SHARDING_LOGICAL_SHARDS =
+            operatorConfig("reconciliation.sharding.logical-shards")
+                    .intType()
+                    .defaultValue(128)
+                    .withDescription(
+                            "Number of logical reconciliation shards. The value must be a power of two.");
+
+    @Documentation.Section(SECTION_SYSTEM)
+    public static final ConfigOption<Duration> OPERATOR_RECONCILIATION_SHARDING_LEASE_DURATION =
+            operatorConfig("reconciliation.sharding.lease-duration")
+                    .durationType()
+                    .defaultValue(Duration.ofSeconds(30))
+                    .withDescription(
+                            "Duration after which an inactive reconciliation replica is considered unavailable.");
+
+    @Documentation.Section(SECTION_SYSTEM)
+    public static final ConfigOption<Duration> OPERATOR_RECONCILIATION_SHARDING_REBALANCE_INTERVAL =
+            operatorConfig("reconciliation.sharding.rebalance-interval")
+                    .durationType()
+                    .defaultValue(Duration.ofSeconds(10))
+                    .withDescription(
+                            "Interval at which reconciliation shard assignments are rebalanced.");
+
     @Documentation.Section(SECTION_DYNAMIC)
     public static final ConfigOption<Duration> OPERATOR_JM_SHUTDOWN_TTL =
             operatorConfig("jm-deployment.shutdown-ttl")
