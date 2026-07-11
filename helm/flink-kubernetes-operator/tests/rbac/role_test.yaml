@@ -86,3 +86,18 @@ tests:
       kind: Role
       name: flink-operator
       namespace: flink-operator
+  - contains:
+      path: rules
+      content:
+        apiGroups:
+        - ""
+        resources:
+        - configmaps
+        verbs:
+        - get
+        - list
+        - watch
+        - create
+        - update
+        - patch
+        - delete

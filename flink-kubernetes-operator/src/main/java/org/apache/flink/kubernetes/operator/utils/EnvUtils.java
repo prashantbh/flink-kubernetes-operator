@@ -53,6 +53,7 @@ public class EnvUtils {
     public static final String ENV_WEBHOOK_SERVER_PORT = "WEBHOOK_SERVER_PORT";
     public static final String ENV_CONF_OVERRIDE_DIR = "CONF_OVERRIDE_DIR";
     public static final String ENV_HOSTNAME = "HOSTNAME";
+    public static final String ENV_POD_NAME = "POD_NAME";
     public static final String ENV_OPERATOR_NAME = "OPERATOR_NAME";
     public static final String ENV_OPERATOR_NAMESPACE = "OPERATOR_NAMESPACE";
     public static final String ENV_WATCH_NAMESPACES = "WATCH_NAMESPACES";
