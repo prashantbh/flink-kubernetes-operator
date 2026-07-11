@@ -27,6 +27,7 @@ import org.apache.flink.kubernetes.operator.controller.bluegreen.BlueGreenDeploy
 import org.apache.flink.kubernetes.operator.controller.bluegreen.BlueGreenStateHandlerRegistry;
 import org.apache.flink.kubernetes.operator.controller.bluegreen.handlers.BlueGreenStateHandler;
 import org.apache.flink.kubernetes.operator.service.FlinkResourceContextFactory;
+import org.apache.flink.kubernetes.operator.sharding.ResourceOwnership;
 import org.apache.flink.kubernetes.operator.utils.EventSourceUtils;
 import org.apache.flink.kubernetes.operator.utils.StatusRecorder;
 
@@ -76,16 +77,26 @@ public class FlinkBlueGreenDeploymentController implements Reconciler<FlinkBlueG
     private final FlinkConfigManager flinkConfigManager;
     private final StatusRecorder<FlinkBlueGreenDeployment, FlinkBlueGreenDeploymentStatus>
             statusRecorder;
+    private final ResourceOwnership resourceOwnership;
 
     public FlinkBlueGreenDeploymentController(
             FlinkResourceContextFactory ctxFactory,
             FlinkConfigManager flinkConfigManager,
             StatusRecorder<FlinkBlueGreenDeployment, FlinkBlueGreenDeploymentStatus>
                     statusRecorder) {
+        this(ctxFactory, flinkConfigManager, statusRecorder, ResourceOwnership.ALLOW_ALL);
+    }
+
+    public FlinkBlueGreenDeploymentController(
+            FlinkResourceContextFactory ctxFactory,
+            FlinkConfigManager flinkConfigManager,
+            StatusRecorder<FlinkBlueGreenDeployment, FlinkBlueGreenDeploymentStatus> statusRecorder,
+            ResourceOwnership resourceOwnership) {
         this.ctxFactory = ctxFactory;
         this.handlerRegistry = new BlueGreenStateHandlerRegistry();
         this.flinkConfigManager = flinkConfigManager;
         this.statusRecorder = statusRecorder;
+        this.resourceOwnership = resourceOwnership;
     }
 
     @Override
@@ -115,6 +126,9 @@ public class FlinkBlueGreenDeploymentController implements Reconciler<FlinkBlueG
             FlinkBlueGreenDeployment bgDeployment, Context<FlinkBlueGreenDeployment> josdkContext)
             throws Exception {
 
+        if (!resourceOwnership.isOwner(bgDeployment)) {
+            return UpdateControl.noUpdate();
+        }
         FlinkBlueGreenDeploymentStatus deploymentStatus = bgDeployment.getStatus();
 
         if (deploymentStatus == null) {

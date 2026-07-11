@@ -32,7 +32,9 @@ import java.time.Duration;
 import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Tests for reconciliation sharding configuration. */
 class ReconciliationShardingConfigurationTest {
@@ -41,12 +43,14 @@ class ReconciliationShardingConfigurationTest {
     @MethodSource("validConfigurations")
     void testValidConfiguration(
             Configuration configuration,
+            boolean enabled,
             int logicalShardCount,
             Duration leaseDuration,
             Duration rebalanceInterval) {
         var shardingConfiguration =
                 ReconciliationShardingConfiguration.fromConfiguration(configuration);
 
+        assertEquals(enabled, shardingConfiguration.isEnabled());
         assertEquals(logicalShardCount, shardingConfiguration.getLogicalShardCount());
         assertEquals(leaseDuration, shardingConfiguration.getLeaseDuration());
         assertEquals(rebalanceInterval, shardingConfiguration.getRebalanceInterval());
@@ -56,6 +60,8 @@ class ReconciliationShardingConfigurationTest {
     @ValueSource(ints = {-2, 0, 3, 127})
     void testRejectsNonPowerOfTwoShardCount(int logicalShardCount) {
         Configuration configuration = new Configuration();
+        configuration.set(
+                KubernetesOperatorConfigOptions.OPERATOR_RECONCILIATION_SHARDING_ENABLED, true);
         configuration.set(
                 KubernetesOperatorConfigOptions.OPERATOR_RECONCILIATION_SHARDING_LOGICAL_SHARDS,
                 logicalShardCount);
@@ -69,6 +75,8 @@ class ReconciliationShardingConfigurationTest {
     @MethodSource("invalidSettings")
     <T> void testRejectsInvalidPositiveSetting(ConfigOption<T> option, T value) {
         Configuration configuration = new Configuration();
+        configuration.set(
+                KubernetesOperatorConfigOptions.OPERATOR_RECONCILIATION_SHARDING_ENABLED, true);
         configuration.set(option, value);
 
         assertThrows(
@@ -82,9 +90,56 @@ class ReconciliationShardingConfigurationTest {
         assertEquals(expected, ReconciliationShardingConfiguration.isPowerOfTwo(value));
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testEnabledFlag(boolean enabled) {
+        Configuration configuration = new Configuration();
+        configuration.set(
+                KubernetesOperatorConfigOptions.OPERATOR_RECONCILIATION_SHARDING_ENABLED, enabled);
+
+        if (enabled) {
+            assertTrue(
+                    ReconciliationShardingConfiguration.fromConfiguration(configuration)
+                            .isEnabled());
+        } else {
+            assertFalse(
+                    ReconciliationShardingConfiguration.fromConfiguration(configuration)
+                            .isEnabled());
+        }
+    }
+
+    @org.junit.jupiter.api.Test
+    void testRejectsLeaderElectionWithSharding() {
+        Configuration configuration = new Configuration();
+        configuration.set(
+                KubernetesOperatorConfigOptions.OPERATOR_RECONCILIATION_SHARDING_ENABLED, true);
+        configuration.set(KubernetesOperatorConfigOptions.OPERATOR_LEADER_ELECTION_ENABLED, true);
+
+        assertThrows(
+                IllegalConfigurationException.class,
+                () -> ReconciliationShardingConfiguration.fromConfiguration(configuration));
+    }
+
+    @org.junit.jupiter.api.Test
+    void testDisabledShardingIgnoresDormantInvalidSettings() {
+        Configuration configuration = new Configuration();
+        configuration.set(
+                KubernetesOperatorConfigOptions.OPERATOR_RECONCILIATION_SHARDING_ENABLED, false);
+        configuration.set(
+                KubernetesOperatorConfigOptions.OPERATOR_RECONCILIATION_SHARDING_LOGICAL_SHARDS, 3);
+        configuration.set(
+                KubernetesOperatorConfigOptions.OPERATOR_RECONCILIATION_SHARDING_LEASE_DURATION,
+                Duration.ZERO);
+
+        assertFalse(
+                ReconciliationShardingConfiguration.fromConfiguration(configuration).isEnabled());
+    }
+
     private static Stream<Arguments> validConfigurations() {
         Configuration defaults = new Configuration();
         Configuration configured = new Configuration();
+        configured.set(
+                KubernetesOperatorConfigOptions.OPERATOR_RECONCILIATION_SHARDING_ENABLED, true);
         configured.set(
                 KubernetesOperatorConfigOptions.OPERATOR_RECONCILIATION_SHARDING_LOGICAL_SHARDS,
                 256);
@@ -95,8 +150,9 @@ class ReconciliationShardingConfigurationTest {
                 KubernetesOperatorConfigOptions.OPERATOR_RECONCILIATION_SHARDING_REBALANCE_INTERVAL,
                 Duration.ofSeconds(15));
         return Stream.of(
-                Arguments.of(defaults, 128, Duration.ofSeconds(30), Duration.ofSeconds(10)),
-                Arguments.of(configured, 256, Duration.ofSeconds(45), Duration.ofSeconds(15)));
+                Arguments.of(defaults, false, 128, Duration.ofSeconds(30), Duration.ofSeconds(10)),
+                Arguments.of(
+                        configured, true, 256, Duration.ofSeconds(45), Duration.ofSeconds(15)));
     }
 
     private static Stream<Arguments> invalidSettings() {

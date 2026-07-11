@@ -601,6 +601,14 @@ public class KubernetesOperatorConfigOptions {
                     .withDescription("Leader election retry period.");
 
     @Documentation.Section(SECTION_SYSTEM)
+    public static final ConfigOption<Boolean> OPERATOR_RECONCILIATION_SHARDING_ENABLED =
+            operatorConfig("reconciliation.sharding.enabled")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Enable active-active reconciliation sharding across operator replicas.");
+
+    @Documentation.Section(SECTION_SYSTEM)
     public static final ConfigOption<Integer> OPERATOR_RECONCILIATION_SHARDING_LOGICAL_SHARDS =
             operatorConfig("reconciliation.sharding.logical-shards")
                     .intType()

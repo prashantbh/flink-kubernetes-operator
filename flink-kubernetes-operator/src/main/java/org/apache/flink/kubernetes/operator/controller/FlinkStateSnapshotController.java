@@ -24,6 +24,7 @@ import org.apache.flink.kubernetes.operator.observer.snapshot.StateSnapshotObser
 import org.apache.flink.kubernetes.operator.reconciler.ReconciliationUtils;
 import org.apache.flink.kubernetes.operator.reconciler.snapshot.StateSnapshotReconciler;
 import org.apache.flink.kubernetes.operator.service.FlinkResourceContextFactory;
+import org.apache.flink.kubernetes.operator.sharding.ResourceOwnership;
 import org.apache.flink.kubernetes.operator.utils.EventRecorder;
 import org.apache.flink.kubernetes.operator.utils.EventSourceUtils;
 import org.apache.flink.kubernetes.operator.utils.FlinkStateSnapshotUtils;
@@ -39,7 +40,6 @@ import io.javaoperatorsdk.operator.api.reconciler.EventSourceContext;
 import io.javaoperatorsdk.operator.api.reconciler.Reconciler;
 import io.javaoperatorsdk.operator.api.reconciler.UpdateControl;
 import io.javaoperatorsdk.operator.processing.event.source.EventSource;
-import lombok.RequiredArgsConstructor;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -50,7 +50,6 @@ import java.util.Objects;
 import java.util.Set;
 
 /** Controller that runs the main reconcile loop for {@link FlinkStateSnapshot}. */
-@RequiredArgsConstructor
 @ControllerConfiguration
 public class FlinkStateSnapshotController
         implements Reconciler<FlinkStateSnapshot>, Cleaner<FlinkStateSnapshot> {
@@ -64,10 +63,52 @@ public class FlinkStateSnapshotController
     private final EventRecorder eventRecorder;
     private final MetricManager<FlinkStateSnapshot> metricManager;
     private final StatusRecorder<FlinkStateSnapshot, FlinkStateSnapshotStatus> statusRecorder;
+    private final ResourceOwnership resourceOwnership;
+
+    public FlinkStateSnapshotController(
+            Set<FlinkResourceValidator> validators,
+            FlinkResourceContextFactory ctxFactory,
+            StateSnapshotReconciler reconciler,
+            StateSnapshotObserver observer,
+            EventRecorder eventRecorder,
+            MetricManager<FlinkStateSnapshot> metricManager,
+            StatusRecorder<FlinkStateSnapshot, FlinkStateSnapshotStatus> statusRecorder) {
+        this(
+                validators,
+                ctxFactory,
+                reconciler,
+                observer,
+                eventRecorder,
+                metricManager,
+                statusRecorder,
+                ResourceOwnership.ALLOW_ALL);
+    }
+
+    public FlinkStateSnapshotController(
+            Set<FlinkResourceValidator> validators,
+            FlinkResourceContextFactory ctxFactory,
+            StateSnapshotReconciler reconciler,
+            StateSnapshotObserver observer,
+            EventRecorder eventRecorder,
+            MetricManager<FlinkStateSnapshot> metricManager,
+            StatusRecorder<FlinkStateSnapshot, FlinkStateSnapshotStatus> statusRecorder,
+            ResourceOwnership resourceOwnership) {
+        this.validators = validators;
+        this.ctxFactory = ctxFactory;
+        this.reconciler = reconciler;
+        this.observer = observer;
+        this.eventRecorder = eventRecorder;
+        this.metricManager = metricManager;
+        this.statusRecorder = statusRecorder;
+        this.resourceOwnership = resourceOwnership;
+    }
 
     @Override
     public UpdateControl<FlinkStateSnapshot> reconcile(
             FlinkStateSnapshot flinkStateSnapshot, Context<FlinkStateSnapshot> josdkContext) {
+        if (!resourceOwnership.isOwner(flinkStateSnapshot)) {
+            return UpdateControl.noUpdate();
+        }
         // status might be null here
         flinkStateSnapshot.setStatus(
                 Objects.requireNonNullElseGet(
@@ -89,6 +130,9 @@ public class FlinkStateSnapshotController
     @Override
     public DeleteControl cleanup(
             FlinkStateSnapshot flinkStateSnapshot, Context<FlinkStateSnapshot> josdkContext) {
+        if (!resourceOwnership.isOwner(flinkStateSnapshot)) {
+            return DeleteControl.noFinalizerRemoval();
+        }
         var ctx = ctxFactory.getFlinkStateSnapshotContext(flinkStateSnapshot, josdkContext);
         try {
             metricManager.onRemove(flinkStateSnapshot);
@@ -113,6 +157,9 @@ public class FlinkStateSnapshotController
     @Override
     public ErrorStatusUpdateControl<FlinkStateSnapshot> updateErrorStatus(
             FlinkStateSnapshot resource, Context<FlinkStateSnapshot> context, Exception e) {
+        if (!resourceOwnership.isOwner(resource)) {
+            return ErrorStatusUpdateControl.<FlinkStateSnapshot>noStatusUpdate().withNoRetry();
+        }
         var ctx = ctxFactory.getFlinkStateSnapshotContext(resource, context);
         ReconciliationUtils.updateForReconciliationError(ctx, e);
 

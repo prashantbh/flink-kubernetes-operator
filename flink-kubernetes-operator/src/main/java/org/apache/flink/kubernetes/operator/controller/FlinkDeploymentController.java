@@ -32,6 +32,7 @@ import org.apache.flink.kubernetes.operator.observer.deployment.FlinkDeploymentO
 import org.apache.flink.kubernetes.operator.reconciler.ReconciliationUtils;
 import org.apache.flink.kubernetes.operator.reconciler.deployment.ReconcilerFactory;
 import org.apache.flink.kubernetes.operator.service.FlinkResourceContextFactory;
+import org.apache.flink.kubernetes.operator.sharding.ResourceOwnership;
 import org.apache.flink.kubernetes.operator.utils.EventRecorder;
 import org.apache.flink.kubernetes.operator.utils.EventSourceUtils;
 import org.apache.flink.kubernetes.operator.utils.ExceptionUtils;
@@ -71,6 +72,7 @@ public class FlinkDeploymentController
     private final EventRecorder eventRecorder;
     private final CanaryResourceManager<FlinkDeployment> canaryResourceManager;
     private final FlinkConfigManager flinkConfigManager;
+    private final ResourceOwnership resourceOwnership;
 
     public FlinkDeploymentController(
             Set<FlinkResourceValidator> validators,
@@ -81,6 +83,28 @@ public class FlinkDeploymentController
             EventRecorder eventRecorder,
             CanaryResourceManager<FlinkDeployment> canaryResourceManager,
             FlinkConfigManager flinkConfigManager) {
+        this(
+                validators,
+                ctxFactory,
+                reconcilerFactory,
+                observerFactory,
+                statusRecorder,
+                eventRecorder,
+                canaryResourceManager,
+                flinkConfigManager,
+                ResourceOwnership.ALLOW_ALL);
+    }
+
+    public FlinkDeploymentController(
+            Set<FlinkResourceValidator> validators,
+            FlinkResourceContextFactory ctxFactory,
+            ReconcilerFactory reconcilerFactory,
+            FlinkDeploymentObserverFactory observerFactory,
+            StatusRecorder<FlinkDeployment, FlinkDeploymentStatus> statusRecorder,
+            EventRecorder eventRecorder,
+            CanaryResourceManager<FlinkDeployment> canaryResourceManager,
+            FlinkConfigManager flinkConfigManager,
+            ResourceOwnership resourceOwnership) {
         this.validators = validators;
         this.ctxFactory = ctxFactory;
         this.reconcilerFactory = reconcilerFactory;
@@ -89,10 +113,14 @@ public class FlinkDeploymentController
         this.eventRecorder = eventRecorder;
         this.canaryResourceManager = canaryResourceManager;
         this.flinkConfigManager = flinkConfigManager;
+        this.resourceOwnership = resourceOwnership;
     }
 
     @Override
     public DeleteControl cleanup(FlinkDeployment flinkApp, Context josdkContext) {
+        if (!resourceOwnership.isOwner(flinkApp)) {
+            return DeleteControl.noFinalizerRemoval();
+        }
         if (canaryResourceManager.handleCanaryResourceDeletion(flinkApp)) {
             return DeleteControl.defaultDelete();
         }
@@ -127,6 +155,9 @@ public class FlinkDeploymentController
     public UpdateControl<FlinkDeployment> reconcile(FlinkDeployment flinkApp, Context josdkContext)
             throws Exception {
 
+        if (!resourceOwnership.isOwner(flinkApp)) {
+            return UpdateControl.noUpdate();
+        }
         if (canaryResourceManager.handleCanaryResourceReconciliation(
                 flinkApp, josdkContext.getClient())) {
             return UpdateControl.noUpdate();
@@ -204,6 +235,9 @@ public class FlinkDeploymentController
     @Override
     public ErrorStatusUpdateControl<FlinkDeployment> updateErrorStatus(
             FlinkDeployment flinkDeployment, Context<FlinkDeployment> context, Exception e) {
+        if (!resourceOwnership.isOwner(flinkDeployment)) {
+            return ErrorStatusUpdateControl.<FlinkDeployment>noStatusUpdate().withNoRetry();
+        }
         var ctx = ctxFactory.getResourceContext(flinkDeployment, context);
         return ReconciliationUtils.toErrorStatusUpdateControl(ctx, e, statusRecorder);
     }

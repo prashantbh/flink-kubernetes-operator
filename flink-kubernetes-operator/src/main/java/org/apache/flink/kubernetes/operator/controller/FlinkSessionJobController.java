@@ -28,6 +28,7 @@ import org.apache.flink.kubernetes.operator.observer.Observer;
 import org.apache.flink.kubernetes.operator.reconciler.Reconciler;
 import org.apache.flink.kubernetes.operator.reconciler.ReconciliationUtils;
 import org.apache.flink.kubernetes.operator.service.FlinkResourceContextFactory;
+import org.apache.flink.kubernetes.operator.sharding.ResourceOwnership;
 import org.apache.flink.kubernetes.operator.utils.EventRecorder;
 import org.apache.flink.kubernetes.operator.utils.EventSourceUtils;
 import org.apache.flink.kubernetes.operator.utils.ExceptionUtils;
@@ -67,6 +68,7 @@ public class FlinkSessionJobController
     private final StatusRecorder<FlinkSessionJob, FlinkSessionJobStatus> statusRecorder;
     private final EventRecorder eventRecorder;
     private final CanaryResourceManager<FlinkSessionJob> canaryResourceManager;
+    private final ResourceOwnership resourceOwnership;
 
     public FlinkSessionJobController(
             Set<FlinkResourceValidator> validators,
@@ -76,6 +78,26 @@ public class FlinkSessionJobController
             StatusRecorder<FlinkSessionJob, FlinkSessionJobStatus> statusRecorder,
             EventRecorder eventRecorder,
             CanaryResourceManager<FlinkSessionJob> canaryResourceManager) {
+        this(
+                validators,
+                ctxFactory,
+                reconciler,
+                observer,
+                statusRecorder,
+                eventRecorder,
+                canaryResourceManager,
+                ResourceOwnership.ALLOW_ALL);
+    }
+
+    public FlinkSessionJobController(
+            Set<FlinkResourceValidator> validators,
+            FlinkResourceContextFactory ctxFactory,
+            Reconciler<FlinkSessionJob> reconciler,
+            Observer<FlinkSessionJob> observer,
+            StatusRecorder<FlinkSessionJob, FlinkSessionJobStatus> statusRecorder,
+            EventRecorder eventRecorder,
+            CanaryResourceManager<FlinkSessionJob> canaryResourceManager,
+            ResourceOwnership resourceOwnership) {
         this.validators = validators;
         this.ctxFactory = ctxFactory;
         this.reconciler = reconciler;
@@ -83,12 +105,16 @@ public class FlinkSessionJobController
         this.statusRecorder = statusRecorder;
         this.eventRecorder = eventRecorder;
         this.canaryResourceManager = canaryResourceManager;
+        this.resourceOwnership = resourceOwnership;
     }
 
     @Override
     public UpdateControl<FlinkSessionJob> reconcile(
             FlinkSessionJob flinkSessionJob, Context josdkContext) {
 
+        if (!resourceOwnership.isOwner(flinkSessionJob)) {
+            return UpdateControl.noUpdate();
+        }
         if (canaryResourceManager.handleCanaryResourceReconciliation(
                 flinkSessionJob, josdkContext.getClient())) {
             return UpdateControl.noUpdate();
@@ -126,6 +152,9 @@ public class FlinkSessionJobController
 
     @Override
     public DeleteControl cleanup(FlinkSessionJob sessionJob, Context josdkContext) {
+        if (!resourceOwnership.isOwner(sessionJob)) {
+            return DeleteControl.noFinalizerRemoval();
+        }
         if (canaryResourceManager.handleCanaryResourceDeletion(sessionJob)) {
             return DeleteControl.defaultDelete();
         }
@@ -169,6 +198,9 @@ public class FlinkSessionJobController
     @Override
     public ErrorStatusUpdateControl<FlinkSessionJob> updateErrorStatus(
             FlinkSessionJob sessionJob, Context<FlinkSessionJob> context, Exception e) {
+        if (!resourceOwnership.isOwner(sessionJob)) {
+            return ErrorStatusUpdateControl.<FlinkSessionJob>noStatusUpdate().withNoRetry();
+        }
         var ctx = ctxFactory.getResourceContext(sessionJob, context);
         return ReconciliationUtils.toErrorStatusUpdateControl(ctx, e, statusRecorder);
     }

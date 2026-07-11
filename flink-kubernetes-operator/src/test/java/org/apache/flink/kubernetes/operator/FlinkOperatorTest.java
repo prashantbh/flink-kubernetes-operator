@@ -84,6 +84,12 @@ class FlinkOperatorTest {
                         .map(c -> c.getInformerConfig().getLabelSelector());
 
         labelSelectors.forEach(selector -> Assertions.assertEquals(testSelector, selector));
+        testOperator.registeredControllers.stream()
+                .map(RegisteredController::getConfiguration)
+                .forEach(
+                        configuration ->
+                                Assertions.assertNull(
+                                        configuration.getInformerConfig().getGenericFilter()));
         Assertions.assertFalse(configService.stopOnInformerErrorDuringStartup());
 
         testOperator.registeredControllers.stream()
@@ -120,5 +126,29 @@ class FlinkOperatorTest {
                         .getConfigurationService()
                         .getLeaderElectionConfiguration()
                         .isEmpty());
+    }
+
+    @Test
+    void testShardingConfiguresOwnershipFilterWithoutLeaderElection() {
+        Configuration operatorConfig = new Configuration();
+        operatorConfig.set(
+                KubernetesOperatorConfigOptions.OPERATOR_RECONCILIATION_SHARDING_ENABLED, true);
+
+        FlinkOperator flinkOperator =
+                new FlinkOperator(operatorConfig, kubernetesClient, resource -> false);
+        flinkOperator.registerDeploymentController();
+
+        assertTrue(
+                flinkOperator
+                        .getOperator()
+                        .getConfigurationService()
+                        .getLeaderElectionConfiguration()
+                        .isEmpty());
+        flinkOperator.registeredControllers.stream()
+                .map(RegisteredController::getConfiguration)
+                .forEach(
+                        configuration ->
+                                Assertions.assertNotNull(
+                                        configuration.getInformerConfig().getGenericFilter()));
     }
 }

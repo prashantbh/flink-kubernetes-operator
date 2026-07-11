@@ -50,6 +50,11 @@ import org.apache.flink.kubernetes.operator.reconciler.sessionjob.SessionJobReco
 import org.apache.flink.kubernetes.operator.reconciler.snapshot.StateSnapshotReconciler;
 import org.apache.flink.kubernetes.operator.resources.ClusterResourceManager;
 import org.apache.flink.kubernetes.operator.service.FlinkResourceContextFactory;
+import org.apache.flink.kubernetes.operator.sharding.PrimaryResourceEnqueuer;
+import org.apache.flink.kubernetes.operator.sharding.ReconciliationShardingConfiguration;
+import org.apache.flink.kubernetes.operator.sharding.ReconciliationShardingRuntime;
+import org.apache.flink.kubernetes.operator.sharding.ResourceOwnership;
+import org.apache.flink.kubernetes.operator.sharding.ShardOwnershipChange;
 import org.apache.flink.kubernetes.operator.utils.EnvUtils;
 import org.apache.flink.kubernetes.operator.utils.EventRecorder;
 import org.apache.flink.kubernetes.operator.utils.KubernetesClientUtils;
@@ -62,6 +67,7 @@ import io.javaoperatorsdk.operator.Operator;
 import io.javaoperatorsdk.operator.RegisteredController;
 import io.javaoperatorsdk.operator.api.config.ConfigurationServiceOverrider;
 import io.javaoperatorsdk.operator.api.config.ControllerConfigurationOverrider;
+import io.javaoperatorsdk.operator.processing.Controller;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -90,13 +96,32 @@ public class FlinkOperator {
 
     private final EventRecorder eventRecorder;
     private final Configuration baseConfig;
+    private final ReconciliationShardingConfiguration shardingConfiguration;
+    private final ResourceOwnership resourceOwnership;
+    @Nullable private final ReconciliationShardingRuntime shardingRuntime;
 
     public FlinkOperator(@Nullable Configuration conf) {
-        this(conf, null);
+        this(conf, null, null, false);
     }
 
     @VisibleForTesting
     FlinkOperator(@Nullable Configuration conf, KubernetesClient client) {
+        this(conf, client, null, false);
+    }
+
+    @VisibleForTesting
+    FlinkOperator(
+            @Nullable Configuration conf,
+            KubernetesClient client,
+            ResourceOwnership resourceOwnership) {
+        this(conf, client, resourceOwnership, true);
+    }
+
+    private FlinkOperator(
+            @Nullable Configuration conf,
+            KubernetesClient client,
+            @Nullable ResourceOwnership resourceOwnershipOverride,
+            boolean useResourceOwnershipOverride) {
         this.configManager =
                 conf != null
                         ? new FlinkConfigManager(conf) // For testing only
@@ -105,6 +130,7 @@ public class FlinkOperator {
                                 KubernetesClientUtils.isCrdInstalled(FlinkStateSnapshot.class));
 
         baseConfig = configManager.getDefaultConfig();
+        shardingConfiguration = ReconciliationShardingConfiguration.fromConfiguration(baseConfig);
         this.metricGroup = OperatorMetricUtils.initOperatorMetrics(baseConfig);
         if (client == null) {
             this.client =
@@ -112,6 +138,22 @@ public class FlinkOperator {
                             configManager.getOperatorConfiguration(), this.metricGroup);
         } else {
             this.client = client;
+        }
+        if (shardingConfiguration.isEnabled()) {
+            if (useResourceOwnershipOverride) {
+                this.shardingRuntime = null;
+                this.resourceOwnership = resourceOwnershipOverride;
+            } else {
+                this.shardingRuntime =
+                        ReconciliationShardingRuntime.create(
+                                this.client,
+                                shardingConfiguration,
+                                this::enqueueNewlyOwnedResources);
+                this.resourceOwnership = this.shardingRuntime.getResourceOwnership();
+            }
+        } else {
+            this.shardingRuntime = null;
+            this.resourceOwnership = ResourceOwnership.ALLOW_ALL;
         }
         this.operator = createOperator();
         this.validators = ValidatorUtils.discoverValidators(configManager);
@@ -174,6 +216,8 @@ public class FlinkOperator {
         if (leaderElectionConf != null) {
             overrider.withLeaderElectionConfiguration(leaderElectionConf);
             LOG.info("Operator leader election is enabled.");
+        } else if (shardingConfiguration.isEnabled()) {
+            LOG.info("Active-active reconciliation sharding is enabled.");
         } else {
             LOG.info("Operator leader election is disabled.");
         }
@@ -201,7 +245,8 @@ public class FlinkOperator {
                         statusRecorder,
                         eventRecorder,
                         canaryResourceManager,
-                        configManager);
+                        configManager,
+                        resourceOwnership);
         registeredControllers.add(operator.register(controller, this::overrideControllerConfigs));
     }
 
@@ -225,7 +270,8 @@ public class FlinkOperator {
                         observer,
                         statusRecorder,
                         eventRecorder,
-                        canaryResourceManager);
+                        canaryResourceManager,
+                        resourceOwnership);
         registeredControllers.add(operator.register(controller, this::overrideControllerConfigs));
     }
 
@@ -251,7 +297,8 @@ public class FlinkOperator {
                         observer,
                         eventRecorder,
                         metricManager,
-                        statusRecorder);
+                        statusRecorder,
+                        resourceOwnership);
         registeredControllers.add(operator.register(controller, this::overrideControllerConfigs));
     }
 
@@ -262,7 +309,8 @@ public class FlinkOperator {
         var statusRecorder =
                 StatusRecorder.createForFlinkBlueGreenDeployment(client, metricManager, listeners);
         var controller =
-                new FlinkBlueGreenDeploymentController(ctxFactory, configManager, statusRecorder);
+                new FlinkBlueGreenDeploymentController(
+                        ctxFactory, configManager, statusRecorder, resourceOwnership);
         registeredControllers.add(operator.register(controller, this::overrideControllerConfigs));
     }
 
@@ -280,6 +328,23 @@ public class FlinkOperator {
                 "Configuring operator to select custom resources with the {} labels.",
                 labelSelector);
         overrider.withLabelSelector(labelSelector);
+        if (shardingConfiguration.isEnabled()) {
+            overrider.withGenericFilter(resourceOwnership::isOwner);
+        }
+    }
+
+    private void enqueueNewlyOwnedResources(ShardOwnershipChange ownershipChange) {
+        registeredControllers.forEach(
+                registeredController -> {
+                    if (registeredController instanceof Controller<?>) {
+                        PrimaryResourceEnqueuer.enqueue(
+                                (Controller<?>) registeredController, ownershipChange);
+                    } else {
+                        LOG.warn(
+                                "Cannot enqueue newly owned resources for unsupported controller type {}.",
+                                registeredController.getClass().getName());
+                    }
+                });
     }
 
     public void run() {
@@ -287,9 +352,25 @@ public class FlinkOperator {
         registerSessionJobController();
         registerSnapshotController();
         registerBlueGreenController();
-        operator.installShutdownHook(
-                baseConfig.get(KubernetesOperatorConfigOptions.OPERATOR_TERMINATION_TIMEOUT));
+        if (shardingRuntime == null) {
+            operator.installShutdownHook(
+                    baseConfig.get(KubernetesOperatorConfigOptions.OPERATOR_TERMINATION_TIMEOUT));
+        } else {
+            Runtime.getRuntime().addShutdownHook(new Thread(this::stop));
+        }
         operator.start();
+        if (shardingRuntime != null) {
+            try {
+                shardingRuntime.start();
+            } catch (RuntimeException startupFailure) {
+                try {
+                    operator.stop();
+                } catch (RuntimeException stopFailure) {
+                    startupFailure.addSuppressed(stopFailure);
+                }
+                throw startupFailure;
+            }
+        }
         if (operatorHealthService != null) {
             HealthProbe.INSTANCE.setRuntimeInfo(operator.getRuntimeInfo());
             Runtime.getRuntime().addShutdownHook(new Thread(operatorHealthService::stop));
@@ -298,7 +379,27 @@ public class FlinkOperator {
     }
 
     public void stop() {
-        operator.stop();
+        RuntimeException stopFailure = null;
+        try {
+            operator.stop();
+        } catch (RuntimeException operatorStopFailure) {
+            stopFailure = operatorStopFailure;
+        } finally {
+            if (shardingRuntime != null) {
+                try {
+                    shardingRuntime.close();
+                } catch (RuntimeException shardingStopFailure) {
+                    if (stopFailure == null) {
+                        stopFailure = shardingStopFailure;
+                    } else {
+                        stopFailure.addSuppressed(shardingStopFailure);
+                    }
+                }
+            }
+        }
+        if (stopFailure != null) {
+            throw stopFailure;
+        }
     }
 
     public static void main(String... args) {

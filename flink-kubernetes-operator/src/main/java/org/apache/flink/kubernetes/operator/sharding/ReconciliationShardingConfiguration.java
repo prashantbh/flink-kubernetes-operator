@@ -31,14 +31,34 @@ import java.time.Duration;
 @Value
 public class ReconciliationShardingConfiguration {
 
+    boolean enabled;
     int logicalShardCount;
     Duration leaseDuration;
     Duration rebalanceInterval;
+
+    public ReconciliationShardingConfiguration(
+            int logicalShardCount, Duration leaseDuration, Duration rebalanceInterval) {
+        this(true, logicalShardCount, leaseDuration, rebalanceInterval);
+    }
+
+    public ReconciliationShardingConfiguration(
+            boolean enabled,
+            int logicalShardCount,
+            Duration leaseDuration,
+            Duration rebalanceInterval) {
+        this.enabled = enabled;
+        this.logicalShardCount = logicalShardCount;
+        this.leaseDuration = leaseDuration;
+        this.rebalanceInterval = rebalanceInterval;
+    }
 
     public static ReconciliationShardingConfiguration fromConfiguration(
             Configuration configuration) {
         var shardingConfiguration =
                 new ReconciliationShardingConfiguration(
+                        configuration.get(
+                                KubernetesOperatorConfigOptions
+                                        .OPERATOR_RECONCILIATION_SHARDING_ENABLED),
                         configuration.get(
                                 KubernetesOperatorConfigOptions
                                         .OPERATOR_RECONCILIATION_SHARDING_LOGICAL_SHARDS),
@@ -48,7 +68,7 @@ public class ReconciliationShardingConfiguration {
                         configuration.get(
                                 KubernetesOperatorConfigOptions
                                         .OPERATOR_RECONCILIATION_SHARDING_REBALANCE_INTERVAL));
-        shardingConfiguration.validate();
+        shardingConfiguration.validate(configuration);
         return shardingConfiguration;
     }
 
@@ -56,7 +76,19 @@ public class ReconciliationShardingConfiguration {
         return value > 0 && (value & (value - 1)) == 0;
     }
 
-    private void validate() {
+    private void validate(Configuration configuration) {
+        if (!enabled) {
+            return;
+        }
+        if (enabled
+                && configuration.get(
+                        KubernetesOperatorConfigOptions.OPERATOR_LEADER_ELECTION_ENABLED)) {
+            throw new IllegalConfigurationException(
+                    KubernetesOperatorConfigOptions.OPERATOR_RECONCILIATION_SHARDING_ENABLED.key()
+                            + " cannot be enabled together with "
+                            + KubernetesOperatorConfigOptions.OPERATOR_LEADER_ELECTION_ENABLED.key()
+                            + ".");
+        }
         if (!isPowerOfTwo(logicalShardCount)) {
             throw invalid(
                     KubernetesOperatorConfigOptions.OPERATOR_RECONCILIATION_SHARDING_LOGICAL_SHARDS,
