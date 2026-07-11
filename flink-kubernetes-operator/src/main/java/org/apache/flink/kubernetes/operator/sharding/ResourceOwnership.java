@@ -27,4 +27,11 @@ public interface ResourceOwnership {
     ResourceOwnership ALLOW_ALL = resource -> true;
 
     boolean isOwner(HasMetadata resource);
+
+    default ReconciliationGuard acquire(HasMetadata resource) {
+        if (!isOwner(resource)) {
+            return ReconciliationGuard.REJECTED;
+        }
+        return ReconciliationMutationGuard.activate(ReconciliationGuard.ALLOW);
+    }
 }

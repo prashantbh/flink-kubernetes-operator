@@ -126,48 +126,60 @@ public class FlinkBlueGreenDeploymentController implements Reconciler<FlinkBlueG
             FlinkBlueGreenDeployment bgDeployment, Context<FlinkBlueGreenDeployment> josdkContext)
             throws Exception {
 
-        if (!resourceOwnership.isOwner(bgDeployment)) {
-            return UpdateControl.noUpdate();
+        try (var guard = resourceOwnership.acquire(bgDeployment)) {
+            if (!guard.isAcquired()) {
+                return UpdateControl.noUpdate();
+            }
+            FlinkBlueGreenDeploymentStatus deploymentStatus = bgDeployment.getStatus();
+
+            if (deploymentStatus == null) {
+                var context =
+                        new BlueGreenContext(
+                                bgDeployment,
+                                new FlinkBlueGreenDeploymentStatus(),
+                                josdkContext,
+                                null,
+                                ctxFactory);
+                UpdateControl<FlinkBlueGreenDeployment> updateControl =
+                        BlueGreenDeploymentService.patchStatusUpdateControl(
+                                        context, INITIALIZING_BLUE, null, null)
+                                .rescheduleAfter(0);
+                statusRecorder.patchAndCacheStatus(bgDeployment, josdkContext.getClient());
+                return rescheduleOnlyWhenFenced(updateControl);
+            } else {
+                FlinkBlueGreenDeploymentState currentState = deploymentStatus.getBlueGreenState();
+                var context =
+                        new BlueGreenContext(
+                                bgDeployment,
+                                deploymentStatus,
+                                josdkContext,
+                                currentState == INITIALIZING_BLUE
+                                        ? null
+                                        : FlinkBlueGreenDeployments.fromSecondaryResources(
+                                                josdkContext),
+                                ctxFactory);
+
+                LOG.debug(
+                        "Processing state: {} for deployment: {}",
+                        currentState,
+                        context.getDeploymentName());
+
+                BlueGreenStateHandler handler = handlerRegistry.getHandler(currentState);
+                UpdateControl<FlinkBlueGreenDeployment> updateControl = handler.handle(context);
+                statusRecorder.patchAndCacheStatus(bgDeployment, josdkContext.getClient());
+                return rescheduleOnlyWhenFenced(updateControl);
+            }
         }
-        FlinkBlueGreenDeploymentStatus deploymentStatus = bgDeployment.getStatus();
+    }
 
-        if (deploymentStatus == null) {
-            var context =
-                    new BlueGreenContext(
-                            bgDeployment,
-                            new FlinkBlueGreenDeploymentStatus(),
-                            josdkContext,
-                            null,
-                            ctxFactory);
-            UpdateControl<FlinkBlueGreenDeployment> updateControl =
-                    BlueGreenDeploymentService.patchStatusUpdateControl(
-                                    context, INITIALIZING_BLUE, null, null)
-                            .rescheduleAfter(0);
-            statusRecorder.patchAndCacheStatus(bgDeployment, josdkContext.getClient());
-            return updateControl;
-        } else {
-            FlinkBlueGreenDeploymentState currentState = deploymentStatus.getBlueGreenState();
-            var context =
-                    new BlueGreenContext(
-                            bgDeployment,
-                            deploymentStatus,
-                            josdkContext,
-                            currentState == INITIALIZING_BLUE
-                                    ? null
-                                    : FlinkBlueGreenDeployments.fromSecondaryResources(
-                                            josdkContext),
-                            ctxFactory);
-
-            LOG.debug(
-                    "Processing state: {} for deployment: {}",
-                    currentState,
-                    context.getDeploymentName());
-
-            BlueGreenStateHandler handler = handlerRegistry.getHandler(currentState);
-            UpdateControl<FlinkBlueGreenDeployment> updateControl = handler.handle(context);
-            statusRecorder.patchAndCacheStatus(bgDeployment, josdkContext.getClient());
+    private UpdateControl<FlinkBlueGreenDeployment> rescheduleOnlyWhenFenced(
+            UpdateControl<FlinkBlueGreenDeployment> updateControl) {
+        if (resourceOwnership == ResourceOwnership.ALLOW_ALL) {
             return updateControl;
         }
+        var rescheduleOnly = UpdateControl.<FlinkBlueGreenDeployment>noUpdate();
+        updateControl.getScheduleDelay().ifPresent(delay -> rescheduleOnly.rescheduleAfter(delay));
+        return rescheduleOnly;
     }
 
     public static void logAndThrow(String message) {

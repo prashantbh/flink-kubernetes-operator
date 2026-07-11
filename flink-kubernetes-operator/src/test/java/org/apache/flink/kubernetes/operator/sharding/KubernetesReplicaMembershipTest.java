@@ -32,9 +32,11 @@ import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.awaitility.Awaitility.await;
 
 /** Tests for {@link KubernetesReplicaMembership}. */
 @EnableKubernetesMockClient(crud = true)
@@ -84,8 +86,13 @@ class KubernetesReplicaMembershipTest {
         assertThat(lease.getMetadata().getAnnotations())
                 .containsEntry(
                         KubernetesReplicaMembership.ANNOTATION_STATE,
-                        KubernetesReplicaMembership.ReplicaState.READY.name());
+                        KubernetesReplicaMembership.ReplicaState.READY.name())
+                .containsEntry(
+                        KubernetesReplicaMembership.ANNOTATION_PROTOCOL_VERSION,
+                        String.valueOf(KubernetesReplicaMembership.PROTOCOL_VERSION))
+                .containsEntry(KubernetesReplicaMembership.ANNOTATION_DRAINED_GENERATION, "0");
 
+        membership.publishDrainedGeneration(7);
         membership.markDraining();
         membership.heartbeat();
 
@@ -98,7 +105,191 @@ class KubernetesReplicaMembershipTest {
         assertThat(lease.getMetadata().getAnnotations())
                 .containsEntry(
                         KubernetesReplicaMembership.ANNOTATION_STATE,
-                        KubernetesReplicaMembership.ReplicaState.DRAINING.name());
+                        KubernetesReplicaMembership.ReplicaState.DRAINING.name())
+                .containsEntry(KubernetesReplicaMembership.ANNOTATION_DRAINED_GENERATION, "7");
+    }
+
+    @Test
+    void testDiscoversProtocolAndDrainedGeneration() {
+        membership.heartbeat();
+
+        assertThat(membership.getActiveReplicaStatuses().get("replica-1"))
+                .isEqualTo(
+                        new KubernetesReplicaMembership.ReplicaStatus(
+                                KubernetesReplicaMembership.ReplicaState.READY,
+                                KubernetesReplicaMembership.PROTOCOL_VERSION,
+                                0));
+    }
+
+    @Test
+    void testReportsLeaseLossOnlyAfterLocalLeaseExpiry() {
+        var mutableClock = new MutableClock(NOW);
+        var lossCount = new AtomicInteger();
+        membership.close();
+        membership =
+                new KubernetesReplicaMembership(
+                        kubernetesClient,
+                        identity,
+                        Duration.ofSeconds(3),
+                        mutableClock,
+                        executor,
+                        false);
+        membership.setLeaseLostListener(lossCount::incrementAndGet);
+        membership.heartbeat();
+
+        mutableClock.set(NOW.plusSeconds(2));
+        membership.reportLeaseLossIfExpired();
+        assertThat(lossCount).hasValue(0);
+
+        mutableClock.set(NOW.plusSeconds(3));
+        membership.reportLeaseLossIfExpired();
+        membership.reportLeaseLossIfExpired();
+        assertThat(lossCount).hasValue(1);
+    }
+
+    @Test
+    void testDelayedHeartbeatCannotRenewAfterLeaseContinuityIsLost() {
+        var mutableClock = new MutableClock(NOW);
+        var lossCount = new AtomicInteger();
+        membership.close();
+        membership =
+                new KubernetesReplicaMembership(
+                        kubernetesClient,
+                        identity,
+                        Duration.ofSeconds(3),
+                        mutableClock,
+                        executor,
+                        false);
+        membership.setLeaseLostListener(lossCount::incrementAndGet);
+        membership.heartbeat();
+
+        mutableClock.set(NOW.plusSeconds(3));
+        membership.heartbeat();
+        mutableClock.set(NOW.plusSeconds(4));
+        membership.heartbeat();
+
+        var lease =
+                kubernetesClient
+                        .leases()
+                        .inNamespace(identity.getNamespace())
+                        .withName(identity.membershipLeaseName())
+                        .get();
+        assertThat(lossCount).hasValue(1);
+        assertThat(lease.getSpec().getRenewTime().toInstant()).isEqualTo(NOW);
+    }
+
+    @Test
+    void testSlowSuccessfulRenewalUsesPersistedRenewTimeForContinuity() {
+        var mutableClock = new MutableClock(NOW.plusSeconds(4));
+        var lossCount = new AtomicInteger();
+        membership.close();
+        membership =
+                new KubernetesReplicaMembership(
+                        kubernetesClient,
+                        identity,
+                        Duration.ofSeconds(3),
+                        mutableClock,
+                        executor,
+                        false);
+        membership.setLeaseLostListener(lossCount::incrementAndGet);
+        var persisted =
+                new LeaseBuilder()
+                        .withNewMetadata()
+                        .withName(identity.membershipLeaseName())
+                        .withNamespace(identity.getNamespace())
+                        .withResourceVersion("1")
+                        .endMetadata()
+                        .withNewSpec()
+                        .withRenewTime(ZonedDateTime.ofInstant(NOW, ZoneOffset.UTC))
+                        .endSpec()
+                        .build();
+
+        var leaseLoss = membership.recordSuccessfulHeartbeat(persisted);
+        assertThat(leaseLoss).isNotNull();
+        leaseLoss.run();
+
+        assertThat(lossCount).hasValue(1);
+    }
+
+    @Test
+    void testWatchdogUsesRemainingPersistedLeaseLifetime() {
+        var mutableClock = new MutableClock(NOW.plusMillis(2900));
+        var lossCount = new AtomicInteger();
+        membership.close();
+        membership =
+                new KubernetesReplicaMembership(
+                        kubernetesClient,
+                        identity,
+                        Duration.ofSeconds(3),
+                        mutableClock,
+                        executor,
+                        false);
+        membership.setLeaseLostListener(lossCount::incrementAndGet);
+        membership.recordSuccessfulHeartbeat(persistedMembershipLease(NOW));
+        membership.scheduleExpiryWatchdog();
+
+        mutableClock.set(NOW.plusSeconds(3));
+
+        await().atMost(Duration.ofSeconds(1))
+                .untilAsserted(() -> assertThat(lossCount).hasValue(1));
+    }
+
+    @Test
+    void testExpiredPersistedHeartbeatIsDeletedAfterTerminalFencing() {
+        var mutableClock = new MutableClock(NOW.plusSeconds(3));
+        var lossCount = new AtomicInteger();
+        membership.close();
+        membership =
+                new KubernetesReplicaMembership(
+                        kubernetesClient,
+                        identity,
+                        Duration.ofSeconds(3),
+                        mutableClock,
+                        executor,
+                        false);
+        membership.setLeaseLostListener(lossCount::incrementAndGet);
+        var persisted = persistedMembershipLease(NOW);
+
+        var leaseLoss = membership.processPersistedHeartbeat(persisted);
+        leaseLoss.run();
+
+        assertThat(lossCount).hasValue(1);
+        assertThat(
+                        kubernetesClient
+                                .leases()
+                                .inNamespace(identity.getNamespace())
+                                .withName(identity.membershipLeaseName())
+                                .get())
+                .isNull();
+    }
+
+    @Test
+    void testJoiningReplicaWaitsForUnversionedReplicasToLeave() {
+        createLease("replica-2", NOW, 30, "READY");
+
+        membership.start();
+
+        var resource =
+                kubernetesClient
+                        .leases()
+                        .inNamespace(identity.getNamespace())
+                        .withName(identity.membershipLeaseName());
+        assertThat(resource.get().getMetadata().getAnnotations())
+                .containsEntry(
+                        KubernetesReplicaMembership.ANNOTATION_STATE,
+                        KubernetesReplicaMembership.ReplicaState.JOINING.name());
+
+        kubernetesClient
+                .leases()
+                .inNamespace(identity.getNamespace())
+                .withName("member-replica-2")
+                .delete();
+        membership.heartbeatSafely();
+
+        assertThat(resource.get().getMetadata().getAnnotations())
+                .containsEntry(
+                        KubernetesReplicaMembership.ANNOTATION_STATE,
+                        KubernetesReplicaMembership.ReplicaState.READY.name());
     }
 
     @Test
@@ -107,11 +298,15 @@ class KubernetesReplicaMembershipTest {
         createLease("replica-2", NOW.minusSeconds(31), 30, "READY");
         createLease("replica-3", NOW, 30, "UNKNOWN");
         createLease("replica-4", NOW, 30, null);
+        createLease("replica-5", NOW, 30, "READY");
 
         assertThat(membership.getActiveReplicas())
                 .containsExactly(
                         java.util.Map.entry(
-                                "replica-1", KubernetesReplicaMembership.ReplicaState.READY));
+                                "replica-1", KubernetesReplicaMembership.ReplicaState.READY),
+                        java.util.Map.entry(
+                                "replica-5",
+                                KubernetesReplicaMembership.ReplicaState.INCOMPATIBLE));
         assertThat(
                         kubernetesClient
                                 .leases()
@@ -146,7 +341,8 @@ class KubernetesReplicaMembershipTest {
         membership.close();
         membership.heartbeat();
 
-        assertThat(resource.get()).isNull();
+        await().atMost(Duration.ofSeconds(5))
+                .untilAsserted(() -> assertThat(resource.get()).isNull());
         assertThatThrownBy(membership::start).isInstanceOf(IllegalStateException.class);
     }
 
@@ -166,6 +362,15 @@ class KubernetesReplicaMembershipTest {
 
     private void createLease(
             String replicaId, Instant renewTime, int leaseDurationSeconds, String state) {
+        createLease(replicaId, renewTime, leaseDurationSeconds, state, null);
+    }
+
+    private void createLease(
+            String replicaId,
+            Instant renewTime,
+            int leaseDurationSeconds,
+            String state,
+            Integer protocolVersion) {
         var metadata =
                 new io.fabric8.kubernetes.api.model.ObjectMetaBuilder()
                         .withName("member-" + replicaId)
@@ -178,6 +383,11 @@ class KubernetesReplicaMembershipTest {
                                 KubernetesReplicaMembership.LABEL_COMPONENT_VALUE);
         if (state != null) {
             metadata.addToAnnotations(KubernetesReplicaMembership.ANNOTATION_STATE, state);
+        }
+        if (protocolVersion != null) {
+            metadata.addToAnnotations(
+                    KubernetesReplicaMembership.ANNOTATION_PROTOCOL_VERSION,
+                    String.valueOf(protocolVersion));
         }
 
         kubernetesClient
@@ -193,5 +403,53 @@ class KubernetesReplicaMembershipTest {
                                 .endSpec()
                                 .build())
                 .create();
+    }
+
+    private io.fabric8.kubernetes.api.model.coordination.v1.Lease persistedMembershipLease(
+            Instant renewTime) {
+        return kubernetesClient
+                .leases()
+                .inNamespace(identity.getNamespace())
+                .resource(
+                        new LeaseBuilder()
+                                .withNewMetadata()
+                                .withName(identity.membershipLeaseName())
+                                .withNamespace(identity.getNamespace())
+                                .endMetadata()
+                                .withNewSpec()
+                                .withHolderIdentity(identity.getReplicaId())
+                                .withRenewTime(ZonedDateTime.ofInstant(renewTime, ZoneOffset.UTC))
+                                .withLeaseDurationSeconds(3)
+                                .endSpec()
+                                .build())
+                .create();
+    }
+
+    private static class MutableClock extends Clock {
+
+        private Instant instant;
+
+        private MutableClock(Instant instant) {
+            this.instant = instant;
+        }
+
+        private void set(Instant instant) {
+            this.instant = instant;
+        }
+
+        @Override
+        public ZoneOffset getZone() {
+            return ZoneOffset.UTC;
+        }
+
+        @Override
+        public Clock withZone(java.time.ZoneId zone) {
+            return this;
+        }
+
+        @Override
+        public Instant instant() {
+            return instant;
+        }
     }
 }

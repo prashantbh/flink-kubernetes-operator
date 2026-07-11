@@ -70,6 +70,7 @@ public class FlinkResourceContextFactory {
     private final ExecutorService clientExecutorService;
     private final KubernetesOperatorMetricGroup operatorMetricGroup;
     private final EventRecorder eventRecorder;
+    private final boolean mutationFencingEnabled;
 
     protected final Map<Tuple2<Class<?>, ResourceID>, KubernetesResourceMetricGroup>
             resourceMetricGroups = new ConcurrentHashMap<>();
@@ -78,9 +79,18 @@ public class FlinkResourceContextFactory {
             FlinkConfigManager configManager,
             KubernetesOperatorMetricGroup operatorMetricGroup,
             EventRecorder eventRecorder) {
+        this(configManager, operatorMetricGroup, eventRecorder, false);
+    }
+
+    public FlinkResourceContextFactory(
+            FlinkConfigManager configManager,
+            KubernetesOperatorMetricGroup operatorMetricGroup,
+            EventRecorder eventRecorder,
+            boolean mutationFencingEnabled) {
         this.configManager = configManager;
         this.operatorMetricGroup = operatorMetricGroup;
         this.eventRecorder = eventRecorder;
+        this.mutationFencingEnabled = mutationFencingEnabled;
         this.artifactManager = new ArtifactManager(configManager);
         this.clientExecutorService =
                 Executors.newFixedThreadPool(
@@ -146,24 +156,32 @@ public class FlinkResourceContextFactory {
     @VisibleForTesting
     protected FlinkService getFlinkService(FlinkResourceContext<?> ctx) {
         var deploymentMode = ctx.getDeploymentMode();
+        FlinkService flinkService;
         switch (deploymentMode) {
             case NATIVE:
-                return new NativeFlinkService(
-                        ctx.getKubernetesClient(),
-                        artifactManager,
-                        clientExecutorService,
-                        ctx.getOperatorConfig(),
-                        eventRecorder);
+                flinkService =
+                        new NativeFlinkService(
+                                ctx.getKubernetesClient(),
+                                artifactManager,
+                                clientExecutorService,
+                                ctx.getOperatorConfig(),
+                                eventRecorder);
+                break;
             case STANDALONE:
-                return new StandaloneFlinkService(
-                        ctx.getKubernetesClient(),
-                        artifactManager,
-                        clientExecutorService,
-                        ctx.getOperatorConfig());
+                flinkService =
+                        new StandaloneFlinkService(
+                                ctx.getKubernetesClient(),
+                                artifactManager,
+                                clientExecutorService,
+                                ctx.getOperatorConfig());
+                break;
             default:
                 throw new UnsupportedOperationException(
                         String.format("Unsupported deployment mode: %s", deploymentMode));
         }
+        return mutationFencingEnabled
+                ? FlinkServiceMutationFencing.wrap(flinkService)
+                : flinkService;
     }
 
     public <CR extends AbstractFlinkResource<?, ?>> void cleanup(CR flinkApp) {

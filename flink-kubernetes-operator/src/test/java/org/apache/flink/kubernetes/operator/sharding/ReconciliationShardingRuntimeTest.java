@@ -44,8 +44,8 @@ class ReconciliationShardingRuntimeTest {
 
         assertThat(actions)
                 .containsExactly(
-                        "ownership-start",
                         "membership-start",
+                        "ownership-start",
                         "coordinator-start",
                         "membership-draining",
                         "ownership-close",
@@ -67,8 +67,8 @@ class ReconciliationShardingRuntimeTest {
                 .hasMessage("coordinator startup failed");
         assertThat(actions)
                 .containsExactly(
-                        "ownership-start",
                         "membership-start",
+                        "ownership-start",
                         "coordinator-start",
                         "membership-draining",
                         "ownership-close",
@@ -98,10 +98,37 @@ class ReconciliationShardingRuntimeTest {
                                                 "coordinator close failed"));
         assertThat(actions)
                 .containsExactly(
-                        "ownership-start",
                         "membership-start",
+                        "ownership-start",
                         "coordinator-start",
                         "membership-draining",
+                        "ownership-close",
+                        "coordinator-close",
+                        "membership-close");
+    }
+
+    @Test
+    void testGracefulDrainPrecedesShutdown() {
+        List<String> actions = new ArrayList<>();
+        ReconciliationShardingRuntime runtime =
+                new ReconciliationShardingRuntime(
+                        new TestingOwnershipManager(actions),
+                        new TestingMembership(actions),
+                        new TestingCoordinator(actions, false));
+        runtime.start();
+
+        assertThat(runtime.drainAndAwait(Duration.ofSeconds(1))).isTrue();
+        runtime.close();
+
+        assertThat(actions)
+                .containsExactly(
+                        "membership-start",
+                        "ownership-start",
+                        "coordinator-start",
+                        "membership-ready-check",
+                        "ownership-draining",
+                        "membership-draining",
+                        "ownership-await",
                         "ownership-close",
                         "coordinator-close",
                         "membership-close");
@@ -133,6 +160,17 @@ class ReconciliationShardingRuntimeTest {
             if (failOnClose) {
                 throw new IllegalStateException("ownership close failed");
             }
+        }
+
+        @Override
+        public synchronized boolean awaitNoOwnedShards(Duration timeout) {
+            actions.add("ownership-await");
+            return true;
+        }
+
+        @Override
+        public synchronized void beginDrain() {
+            actions.add("ownership-draining");
         }
     }
 
@@ -167,6 +205,12 @@ class ReconciliationShardingRuntimeTest {
         @Override
         public synchronized void close() {
             actions.add("membership-close");
+        }
+
+        @Override
+        public boolean hasOtherReadyReplica() {
+            actions.add("membership-ready-check");
+            return true;
         }
     }
 

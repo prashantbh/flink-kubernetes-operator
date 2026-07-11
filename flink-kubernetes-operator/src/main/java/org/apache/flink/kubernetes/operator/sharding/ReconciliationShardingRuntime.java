@@ -20,6 +20,7 @@ package org.apache.flink.kubernetes.operator.sharding;
 
 import io.fabric8.kubernetes.client.KubernetesClient;
 
+import java.time.Duration;
 import java.util.function.Consumer;
 
 /** Lifecycle for active-active reconciliation sharding on one operator replica. */
@@ -31,6 +32,7 @@ public class ReconciliationShardingRuntime implements AutoCloseable {
 
     private boolean started;
     private boolean membershipStarted;
+    private boolean draining;
     private boolean closed;
 
     public static ReconciliationShardingRuntime create(
@@ -44,7 +46,12 @@ public class ReconciliationShardingRuntime implements AutoCloseable {
                 new KubernetesShardAssignmentStore(client, identity);
         ShardOwnershipManager ownershipManager =
                 new ShardOwnershipManager(
-                        identity.getReplicaId(), assignmentStore, ownershipChangeListener);
+                        identity.getReplicaId(),
+                        assignmentStore,
+                        ownershipChangeListener,
+                        membership::publishDrainedGeneration);
+        ownershipManager.setAssignmentDeletionListener(membership::markDraining);
+        membership.setLeaseLostListener(ownershipManager::fence);
         ShardCoordinator coordinator =
                 new ShardCoordinator(client, identity, configuration, membership, assignmentStore);
         return new ReconciliationShardingRuntime(ownershipManager, membership, coordinator);
@@ -71,9 +78,9 @@ public class ReconciliationShardingRuntime implements AutoCloseable {
             throw new IllegalStateException("Reconciliation sharding runtime has already started.");
         }
         try {
-            ownershipManager.start();
             membership.start();
             membershipStarted = true;
+            ownershipManager.start();
             coordinator.start();
             started = true;
         } catch (RuntimeException startupFailure) {
@@ -86,6 +93,30 @@ public class ReconciliationShardingRuntime implements AutoCloseable {
         }
     }
 
+    public boolean drainAndAwait(Duration timeout) {
+        boolean canTransfer;
+        synchronized (this) {
+            if (closed || !membershipStarted) {
+                return true;
+            }
+            canTransfer = membership.hasOtherReadyReplica();
+            ownershipManager.beginDrain();
+            if (!draining) {
+                membership.markDraining();
+                draining = true;
+            }
+        }
+        if (!canTransfer) {
+            return false;
+        }
+        try {
+            return ownershipManager.awaitNoOwnedShards(timeout);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
+    }
+
     @Override
     public synchronized void close() {
         if (closed) {
@@ -93,7 +124,7 @@ public class ReconciliationShardingRuntime implements AutoCloseable {
         }
         closed = true;
         RuntimeException closeFailure = null;
-        if (membershipStarted) {
+        if (membershipStarted && !draining) {
             closeFailure = runCleanup(closeFailure, membership::markDraining);
         }
         closeFailure = runCleanup(closeFailure, ownershipManager::close);

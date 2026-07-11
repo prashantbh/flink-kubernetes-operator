@@ -28,6 +28,8 @@ public class ReplicaIdentity {
 
     private static final String MEMBERSHIP_LEASE_INFIX = "-reconciliation-member-";
     private static final String ASSIGNMENT_CONFIG_MAP_SUFFIX = "-reconciliation-shards";
+    private static final String ASSIGNMENT_INITIALIZATION_CONFIG_MAP_SUFFIX =
+            "-reconciliation-shards-initialized";
     private static final String COORDINATOR_LEASE_SUFFIX = "-reconciliation-shard-coordinator";
 
     String operatorName;
@@ -53,6 +55,10 @@ public class ReplicaIdentity {
 
     public String assignmentConfigMapName() {
         return operatorName + ASSIGNMENT_CONFIG_MAP_SUFFIX;
+    }
+
+    public String assignmentInitializationConfigMapName() {
+        return operatorName + ASSIGNMENT_INITIALIZATION_CONFIG_MAP_SUFFIX;
     }
 
     public String coordinatorLeaseName() {

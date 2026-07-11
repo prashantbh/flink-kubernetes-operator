@@ -21,12 +21,14 @@ package org.apache.flink.kubernetes.operator.utils;
 import org.apache.flink.annotation.VisibleForTesting;
 import org.apache.flink.kubernetes.operator.config.FlinkOperatorConfiguration;
 import org.apache.flink.kubernetes.operator.metrics.KubernetesClientMetrics;
+import org.apache.flink.kubernetes.operator.sharding.KubernetesMutationFencing;
 import org.apache.flink.metrics.MetricGroup;
 
 import io.fabric8.kubernetes.api.model.HasMetadata;
 import io.fabric8.kubernetes.client.Config;
 import io.fabric8.kubernetes.client.KubernetesClient;
 import io.fabric8.kubernetes.client.KubernetesClientBuilder;
+import io.fabric8.kubernetes.client.http.StandardHttpClientBuilder;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -36,10 +38,11 @@ public class KubernetesClientUtils {
     private static final Logger LOG = LoggerFactory.getLogger(KubernetesClientUtils.class);
 
     private static final String METRICS_INTERCEPTOR_NAME = "KubernetesClientMetrics";
+    private static final String MUTATION_FENCING_INTERCEPTOR_NAME = "KubernetesMutationFencing";
 
     public static KubernetesClient getKubernetesClient(
             FlinkOperatorConfiguration operatorConfig, MetricGroup metricGroup) {
-        return getKubernetesClient(operatorConfig, metricGroup, null);
+        return getKubernetesClient(operatorConfig, metricGroup, null, false);
     }
 
     @VisibleForTesting
@@ -47,15 +50,41 @@ public class KubernetesClientUtils {
             FlinkOperatorConfiguration operatorConfig,
             MetricGroup metricGroup,
             Config kubernetesClientConfig) {
+        return getKubernetesClient(operatorConfig, metricGroup, kubernetesClientConfig, false);
+    }
+
+    public static KubernetesClient getKubernetesClient(
+            FlinkOperatorConfiguration operatorConfig,
+            MetricGroup metricGroup,
+            Config kubernetesClientConfig,
+            boolean mutationFencingEnabled) {
 
         var clientBuilder = new KubernetesClientBuilder().withConfig(kubernetesClientConfig);
 
-        if (operatorConfig.isKubernetesClientMetricsEnabled()) {
+        if (operatorConfig.isKubernetesClientMetricsEnabled() || mutationFencingEnabled) {
             clientBuilder.withHttpClientBuilderConsumer(
-                    httpCLientBuilder ->
-                            httpCLientBuilder.addOrReplaceInterceptor(
+                    httpClientBuilder -> {
+                        if (operatorConfig.isKubernetesClientMetricsEnabled()) {
+                            httpClientBuilder.addOrReplaceInterceptor(
                                     METRICS_INTERCEPTOR_NAME,
-                                    new KubernetesClientMetrics(metricGroup, operatorConfig)));
+                                    new KubernetesClientMetrics(metricGroup, operatorConfig));
+                        }
+                        if (mutationFencingEnabled) {
+                            var mutationFencing = new KubernetesMutationFencing();
+                            if (!(httpClientBuilder instanceof StandardHttpClientBuilder)) {
+                                throw new IllegalStateException(
+                                        "Mutation fencing requires Fabric8's standard HTTP client builder.");
+                            }
+                            ((StandardHttpClientBuilder<?, ?, ?>) httpClientBuilder)
+                                    .getInterceptors()
+                                    .replaceAll(
+                                            (name, interceptor) ->
+                                                    mutationFencing.fenceDirectRetries(
+                                                            interceptor));
+                            httpClientBuilder.addOrReplaceInterceptor(
+                                    MUTATION_FENCING_INTERCEPTOR_NAME, mutationFencing);
+                        }
+                    });
         }
 
         return clientBuilder.build();

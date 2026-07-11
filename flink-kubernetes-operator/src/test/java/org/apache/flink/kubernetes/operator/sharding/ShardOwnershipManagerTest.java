@@ -30,6 +30,7 @@ import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -49,7 +50,7 @@ class ShardOwnershipManagerTest {
         assertThat(manager.isOwner(shardZero)).isFalse();
 
         manager.updateAssignment(
-                Optional.of(new ShardAssignment(1, 2, Map.of(0, REPLICA_ID, 1, "replica-2"))));
+                stable(new ShardAssignment(1, 2, Map.of(0, REPLICA_ID, 1, "replica-2"))));
 
         assertThat(manager.isOwner(shardZero)).isTrue();
         assertThat(manager.isOwner(shardOne)).isFalse();
@@ -59,10 +60,117 @@ class ShardOwnershipManagerTest {
                 .isEqualTo(java.util.Set.of(0));
 
         manager.updateAssignment(
-                Optional.of(new ShardAssignment(2, 2, Map.of(0, REPLICA_ID, 1, REPLICA_ID))));
+                stable(new ShardAssignment(2, 2, Map.of(0, REPLICA_ID, 1, REPLICA_ID))));
 
         assertThat(manager.isOwner(shardOne)).isTrue();
         assertThat(changes.get(1).getAcquiredShards()).containsExactly(1);
+    }
+
+    @Test
+    void testTransferBlocksNewWorkAndAcknowledgesAfterInflightDrain() {
+        var drainedGenerations = new ArrayList<Long>();
+        var manager =
+                new ShardOwnershipManager(REPLICA_ID, null, ignored -> {}, drainedGenerations::add);
+        var assignment = new ShardAssignment(1, 2, Map.of(0, REPLICA_ID, 1, "replica-2"));
+        FlinkDeployment outgoing = resourceForShard(0, 2);
+        ReconciliationGuard guard;
+
+        manager.updateAssignment(stable(assignment));
+        guard = manager.acquire(outgoing);
+        manager.updateAssignment(
+                Optional.of(
+                        new ShardAssignmentState(
+                                assignment,
+                                new ShardTransferPlan(2, Map.of(0, "replica-2", 1, "replica-2")))));
+
+        assertThat(manager.isOwner(outgoing)).isFalse();
+        assertThat(manager.acquire(outgoing).isAcquired()).isFalse();
+        assertThat(guard.isValid()).isTrue();
+        assertThat(drainedGenerations).isEmpty();
+
+        guard.close();
+
+        assertThat(drainedGenerations).containsExactly(2L);
+    }
+
+    @Test
+    void testCommitInvalidatesOldGenerationAndAcquiresTargetShard() {
+        var changes = new ArrayList<ShardOwnershipChange>();
+        var manager = new ShardOwnershipManager(REPLICA_ID, null, changes::add);
+        var assignment = new ShardAssignment(1, 2, Map.of(0, "replica-2", 1, REPLICA_ID));
+        FlinkDeployment incoming = resourceForShard(0, 2);
+
+        manager.updateAssignment(stable(assignment));
+        manager.updateAssignment(
+                Optional.of(
+                        new ShardAssignmentState(
+                                assignment,
+                                new ShardTransferPlan(2, Map.of(0, REPLICA_ID, 1, REPLICA_ID)))));
+        assertThat(manager.acquire(incoming).isAcquired()).isFalse();
+
+        manager.updateAssignment(
+                stable(new ShardAssignment(2, 2, Map.of(0, REPLICA_ID, 1, REPLICA_ID))));
+
+        assertThat(manager.isOwner(incoming)).isTrue();
+        assertThat(changes.get(changes.size() - 1).getAcquiredShards()).containsExactly(0);
+    }
+
+    @Test
+    void testAbortReadmitsAndReenqueuesOutgoingShard() {
+        var changes = new ArrayList<ShardOwnershipChange>();
+        var manager = new ShardOwnershipManager(REPLICA_ID, null, changes::add);
+        var assignment = new ShardAssignment(1, 2, Map.of(0, REPLICA_ID, 1, "replica-2"));
+        FlinkDeployment outgoing = resourceForShard(0, 2);
+        manager.updateAssignment(stable(assignment));
+        manager.updateAssignment(
+                Optional.of(
+                        new ShardAssignmentState(
+                                assignment,
+                                new ShardTransferPlan(2, Map.of(0, "replica-2", 1, "replica-2")))));
+
+        manager.updateAssignment(stable(new ShardAssignment(2, 2, assignment.getShardOwners())));
+
+        assertThat(manager.isOwner(outgoing)).isTrue();
+        assertThat(changes.get(changes.size() - 1).getAcquiredShards()).containsExactly(0);
+    }
+
+    @Test
+    void testUnchangedShardGuardSurvivesTransferCommit() {
+        var manager = new ShardOwnershipManager(REPLICA_ID, null, ignored -> {});
+        var assignment = new ShardAssignment(1, 2, Map.of(0, REPLICA_ID, 1, "replica-2"));
+        FlinkDeployment unchanged = resourceForShard(0, 2);
+
+        manager.updateAssignment(stable(assignment));
+        var guard = manager.acquire(unchanged);
+        manager.updateAssignment(
+                Optional.of(
+                        new ShardAssignmentState(
+                                assignment,
+                                new ShardTransferPlan(2, Map.of(0, REPLICA_ID, 1, REPLICA_ID)))));
+        manager.updateAssignment(
+                stable(new ShardAssignment(2, 2, Map.of(0, REPLICA_ID, 1, REPLICA_ID))));
+
+        assertThat(guard.isValid()).isTrue();
+        guard.close();
+    }
+
+    @Test
+    void testOutgoingShardGuardSurvivesTransferAbort() {
+        var manager = new ShardOwnershipManager(REPLICA_ID, null, ignored -> {});
+        var assignment = new ShardAssignment(1, 2, Map.of(0, REPLICA_ID, 1, "replica-2"));
+        FlinkDeployment outgoing = resourceForShard(0, 2);
+        manager.updateAssignment(stable(assignment));
+        var guard = manager.acquire(outgoing);
+
+        manager.updateAssignment(
+                Optional.of(
+                        new ShardAssignmentState(
+                                assignment,
+                                new ShardTransferPlan(2, Map.of(0, "replica-2", 1, "replica-2")))));
+        manager.updateAssignment(stable(new ShardAssignment(2, 2, assignment.getShardOwners())));
+
+        assertThat(guard.isValid()).isTrue();
+        guard.close();
     }
 
     @Test
@@ -71,10 +179,10 @@ class ShardOwnershipManagerTest {
         var manager = new ShardOwnershipManager(REPLICA_ID, null, changes::add);
         FlinkDeployment resource = resourceForShard(0, 2);
         manager.updateAssignment(
-                Optional.of(new ShardAssignment(2, 2, Map.of(0, REPLICA_ID, 1, "replica-2"))));
+                stable(new ShardAssignment(2, 2, Map.of(0, REPLICA_ID, 1, "replica-2"))));
 
         manager.updateAssignment(
-                Optional.of(new ShardAssignment(1, 2, Map.of(0, "replica-2", 1, REPLICA_ID))));
+                stable(new ShardAssignment(1, 2, Map.of(0, "replica-2", 1, REPLICA_ID))));
 
         assertThat(manager.isOwner(resource)).isTrue();
         assertThat(changes).hasSize(1);
@@ -82,30 +190,6 @@ class ShardOwnershipManagerTest {
         manager.updateAssignment(Optional.empty());
 
         assertThat(manager.isOwner(resource)).isFalse();
-    }
-
-    @Test
-    void testShardCountChangeTreatsAllOwnedShardsAsAcquired() {
-        var changes = new ArrayList<ShardOwnershipChange>();
-        var manager = new ShardOwnershipManager(REPLICA_ID, null, changes::add);
-        manager.updateAssignment(
-                Optional.of(new ShardAssignment(1, 2, Map.of(0, REPLICA_ID, 1, "replica-2"))));
-        manager.updateAssignment(
-                Optional.of(
-                        new ShardAssignment(
-                                2,
-                                4,
-                                Map.of(
-                                        0,
-                                        REPLICA_ID,
-                                        1,
-                                        "replica-2",
-                                        2,
-                                        REPLICA_ID,
-                                        3,
-                                        "replica-2"))));
-
-        assertThat(changes.get(1).getAcquiredShards()).containsExactlyInAnyOrder(0, 2);
     }
 
     @Test
@@ -131,7 +215,7 @@ class ShardOwnershipManagerTest {
         var assignment = new ShardAssignment(1, 2, Map.of(0, REPLICA_ID, 1, "replica-2"));
         FlinkDeployment resource = resourceForShard(0, 2);
 
-        assertThatThrownBy(() -> manager.updateAssignment(Optional.of(assignment)))
+        assertThatThrownBy(() -> manager.updateAssignment(stable(assignment)))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessage("enqueue failed");
 
@@ -142,6 +226,67 @@ class ShardOwnershipManagerTest {
     }
 
     @Test
+    void testFenceInvalidatesInflightGuard() {
+        var manager = new ShardOwnershipManager(REPLICA_ID, null, ignored -> {});
+        var assignment = new ShardAssignment(1, 2, Map.of(0, REPLICA_ID, 1, "replica-2"));
+        FlinkDeployment resource = resourceForShard(0, 2);
+        manager.updateAssignment(stable(assignment));
+        var guard = manager.acquire(resource);
+
+        manager.fence();
+
+        assertThat(guard.isValid()).isFalse();
+        assertThatThrownBy(guard::validate).isInstanceOf(StaleShardOwnershipException.class);
+        guard.close();
+    }
+
+    @Test
+    void testFencePermanentlyRejectsLaterAssignmentEvents() {
+        var changes = new ArrayList<ShardOwnershipChange>();
+        var manager = new ShardOwnershipManager(REPLICA_ID, null, changes::add);
+        var assignment = new ShardAssignment(1, 2, Map.of(0, REPLICA_ID, 1, "replica-2"));
+        FlinkDeployment resource = resourceForShard(0, 2);
+        manager.updateAssignment(stable(assignment));
+
+        manager.fence();
+        manager.updateAssignment(
+                stable(new ShardAssignment(2, 2, Map.of(0, REPLICA_ID, 1, "replica-2"))));
+
+        assertThat(manager.isOwner(resource)).isFalse();
+        assertThat(manager.acquire(resource).isAcquired()).isFalse();
+        assertThat(changes).hasSize(1);
+    }
+
+    @Test
+    void testAssignmentDeletionTriggersTerminalListenerOnce() {
+        var deletionCount = new AtomicInteger();
+        var manager = new ShardOwnershipManager(REPLICA_ID, null, ignored -> {});
+        manager.setAssignmentDeletionListener(deletionCount::incrementAndGet);
+        manager.updateAssignment(
+                stable(new ShardAssignment(1, 2, Map.of(0, REPLICA_ID, 1, "replica-2"))));
+
+        manager.updateAssignment(Optional.empty());
+        manager.updateAssignment(Optional.empty());
+
+        assertThat(deletionCount).hasValue(1);
+    }
+
+    @Test
+    void testReplicaDrainStopsNewWorkButKeepsInflightGuardValid() {
+        var manager = new ShardOwnershipManager(REPLICA_ID, null, ignored -> {});
+        var assignment = new ShardAssignment(1, 2, Map.of(0, REPLICA_ID, 1, "replica-2"));
+        FlinkDeployment resource = resourceForShard(0, 2);
+        manager.updateAssignment(stable(assignment));
+        var guard = manager.acquire(resource);
+
+        manager.beginDrain();
+
+        assertThat(manager.acquire(resource).isAcquired()).isFalse();
+        assertThat(guard.isValid()).isTrue();
+        guard.close();
+    }
+
+    @Test
     void testLateAssignmentAfterCloseIsIgnored() {
         var changes = new ArrayList<ShardOwnershipChange>();
         var manager = new ShardOwnershipManager(REPLICA_ID, null, changes::add);
@@ -149,13 +294,17 @@ class ShardOwnershipManagerTest {
         manager.close();
 
         manager.updateAssignment(
-                Optional.of(new ShardAssignment(1, 2, Map.of(0, REPLICA_ID, 1, "replica-2"))));
+                stable(new ShardAssignment(1, 2, Map.of(0, REPLICA_ID, 1, "replica-2"))));
 
         assertThat(manager.isOwner(resource)).isFalse();
         assertThat(changes).isEmpty();
         assertThatThrownBy(manager::start)
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessage("Shard ownership manager has already been closed.");
+    }
+
+    private static Optional<ShardAssignmentState> stable(ShardAssignment assignment) {
+        return Optional.of(ShardAssignmentState.stable(assignment));
     }
 
     private static FlinkDeployment resourceForShard(int targetShard, int shardCount) {

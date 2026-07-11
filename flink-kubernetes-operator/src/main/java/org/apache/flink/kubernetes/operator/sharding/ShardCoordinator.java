@@ -29,6 +29,8 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.time.Duration;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.CompletableFuture;
@@ -36,6 +38,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.function.LongSupplier;
 
 /** Elects a lightweight coordinator that maintains logical shard assignments. */
 public class ShardCoordinator implements AutoCloseable {
@@ -50,7 +53,9 @@ public class ShardCoordinator implements AutoCloseable {
     private final ShardAssignmentPlanner assignmentPlanner;
     private final ScheduledExecutorService executor;
     private final boolean shutdownExecutor;
+    private final LongSupplier nanoTime;
     private final Object coordinationLock = new Object();
+    private final Map<String, Long> missingSourceSinceNanos = new HashMap<>();
 
     private volatile boolean leading;
     private LeaderElector leaderElector;
@@ -74,7 +79,8 @@ public class ShardCoordinator implements AutoCloseable {
                 new ShardAssignmentPlanner(),
                 Executors.newSingleThreadScheduledExecutor(
                         new ExecutorThreadFactory("reconciliation-shard-coordinator")),
-                true);
+                true,
+                System::nanoTime);
     }
 
     ShardCoordinator(
@@ -86,6 +92,28 @@ public class ShardCoordinator implements AutoCloseable {
             ShardAssignmentPlanner assignmentPlanner,
             ScheduledExecutorService executor,
             boolean shutdownExecutor) {
+        this(
+                client,
+                identity,
+                configuration,
+                membership,
+                assignmentStore,
+                assignmentPlanner,
+                executor,
+                shutdownExecutor,
+                System::nanoTime);
+    }
+
+    ShardCoordinator(
+            KubernetesClient client,
+            ReplicaIdentity identity,
+            ReconciliationShardingConfiguration configuration,
+            KubernetesReplicaMembership membership,
+            KubernetesShardAssignmentStore assignmentStore,
+            ShardAssignmentPlanner assignmentPlanner,
+            ScheduledExecutorService executor,
+            boolean shutdownExecutor,
+            LongSupplier nanoTime) {
         this.client = client;
         this.identity = identity;
         this.configuration = configuration;
@@ -94,6 +122,7 @@ public class ShardCoordinator implements AutoCloseable {
         this.assignmentPlanner = assignmentPlanner;
         this.executor = executor;
         this.shutdownExecutor = shutdownExecutor;
+        this.nanoTime = nanoTime;
     }
 
     public synchronized void start() {
@@ -187,15 +216,15 @@ public class ShardCoordinator implements AutoCloseable {
     }
 
     void reconcileAssignment() {
+        Map<String, KubernetesReplicaMembership.ReplicaStatus> activeReplicas =
+                membership.getActiveReplicaStatuses();
         Set<String> readyReplicas = new TreeSet<>();
-        membership
-                .getActiveReplicas()
-                .forEach(
-                        (replicaId, state) -> {
-                            if (state == KubernetesReplicaMembership.ReplicaState.READY) {
-                                readyReplicas.add(replicaId);
-                            }
-                        });
+        activeReplicas.forEach(
+                (replicaId, status) -> {
+                    if (status.getState() == KubernetesReplicaMembership.ReplicaState.READY) {
+                        readyReplicas.add(replicaId);
+                    }
+                });
         if (readyReplicas.isEmpty()) {
             LOG.warn("No ready replicas are available for shard assignment.");
             return;
@@ -203,6 +232,16 @@ public class ShardCoordinator implements AutoCloseable {
 
         var current = assignmentStore.get();
         if (current.isEmpty()) {
+            if (assignmentStore.resumePendingInitialization().isPresent()) {
+                LOG.info("Resumed interrupted shard assignment initialization.");
+                return;
+            }
+            if (assignmentStore.wasAssignmentPreviouslyObserved()
+                    || assignmentStore.isAssignmentInitialized()) {
+                LOG.error(
+                        "Shard assignment disappeared after initialization; refusing to recreate it from a fenced replica.");
+                return;
+            }
             assignmentStore.create(
                     assignmentPlanner.initialAssignment(
                             1, configuration.getLogicalShardCount(), readyReplicas));
@@ -210,6 +249,11 @@ public class ShardCoordinator implements AutoCloseable {
         }
 
         ShardAssignment currentAssignment = current.get().getAssignment();
+        if (current.get().getTransferPlan().isPresent()) {
+            reconcileTransfer(current.get(), activeReplicas);
+            return;
+        }
+        missingSourceSinceNanos.clear();
         if (currentAssignment.getLogicalShardCount() != configuration.getLogicalShardCount()) {
             LOG.info(
                     "Deferring logical shard-count transition from {} to {}.",
@@ -217,13 +261,85 @@ public class ShardCoordinator implements AutoCloseable {
                     configuration.getLogicalShardCount());
             return;
         }
+        if (activeReplicas.values().stream()
+                .anyMatch(
+                        status ->
+                                status.getProtocolVersion()
+                                        < KubernetesReplicaMembership.PROTOCOL_VERSION)) {
+            LOG.info(
+                    "Deferring shard transfer until all active replicas support protocol version {}.",
+                    KubernetesReplicaMembership.PROTOCOL_VERSION);
+            return;
+        }
 
         ShardAssignment nextAssignment =
                 assignmentPlanner.rebalance(
                         currentAssignment, currentAssignment.getGeneration() + 1, readyReplicas);
         if (!nextAssignment.getShardOwners().equals(currentAssignment.getShardOwners())) {
-            assignmentStore.update(current.get(), nextAssignment);
+            assignmentStore.beginTransfer(
+                    current.get(),
+                    new ShardTransferPlan(
+                            nextAssignment.getGeneration(), nextAssignment.getShardOwners()));
         }
+    }
+
+    private void reconcileTransfer(
+            KubernetesShardAssignmentStore.StoredAssignment current,
+            Map<String, KubernetesReplicaMembership.ReplicaStatus> activeReplicas) {
+        ShardAssignment assignment = current.getAssignment();
+        ShardTransferPlan transferPlan = current.getTransferPlan().orElseThrow();
+        Set<Integer> changedShards = transferPlan.changedShards(assignment);
+
+        boolean targetUnavailable =
+                changedShards.stream()
+                        .map(transferPlan.getTargetShardOwners()::get)
+                        .distinct()
+                        .anyMatch(
+                                target -> {
+                                    var status = activeReplicas.get(target);
+                                    return status == null
+                                            || status.getState()
+                                                    != KubernetesReplicaMembership.ReplicaState
+                                                            .READY;
+                                });
+        if (targetUnavailable) {
+            missingSourceSinceNanos.clear();
+            assignmentStore.resolveTransfer(
+                    current,
+                    new ShardAssignment(
+                            transferPlan.getGeneration(),
+                            assignment.getLogicalShardCount(),
+                            assignment.getShardOwners()));
+            return;
+        }
+
+        boolean allSourcesDrained =
+                changedShards.stream()
+                        .map(assignment::ownerOf)
+                        .distinct()
+                        .allMatch(
+                                source -> {
+                                    var status = activeReplicas.get(source);
+                                    if (status == null) {
+                                        return sourceMissingBeyondQuarantine(source);
+                                    }
+                                    missingSourceSinceNanos.remove(source);
+                                    return status.getDrainedGeneration()
+                                            == transferPlan.getGeneration();
+                                });
+        if (allSourcesDrained) {
+            missingSourceSinceNanos.clear();
+            assignmentStore.resolveTransfer(current, transferPlan.targetAssignment(assignment));
+        }
+    }
+
+    private boolean sourceMissingBeyondQuarantine(String source) {
+        long now = nanoTime.getAsLong();
+        long missingSince = missingSourceSinceNanos.computeIfAbsent(source, ignored -> now);
+        if (now - missingSince < configuration.getLeaseDuration().toNanos()) {
+            return false;
+        }
+        return client.pods().inNamespace(identity.getNamespace()).withName(source).get() == null;
     }
 
     private void reconcileAssignmentSafely() {

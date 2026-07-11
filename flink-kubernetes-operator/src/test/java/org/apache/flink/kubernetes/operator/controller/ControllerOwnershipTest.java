@@ -22,11 +22,13 @@ import org.apache.flink.kubernetes.operator.api.FlinkBlueGreenDeployment;
 import org.apache.flink.kubernetes.operator.api.FlinkDeployment;
 import org.apache.flink.kubernetes.operator.api.FlinkSessionJob;
 import org.apache.flink.kubernetes.operator.api.FlinkStateSnapshot;
+import org.apache.flink.kubernetes.operator.sharding.ReconciliationGuard;
 import org.apache.flink.kubernetes.operator.sharding.ResourceOwnership;
 
 import org.junit.jupiter.api.Test;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Verifies that controller callbacks do not execute after shard ownership is lost. */
 class ControllerOwnershipTest {
@@ -77,5 +79,47 @@ class ControllerOwnershipTest {
 
         assertThat(controller.reconcile(new FlinkBlueGreenDeployment(), null).isNoUpdate())
                 .isTrue();
+    }
+
+    @Test
+    void testGuardIsReleasedWhenCallbackFails() {
+        var ownership = new TrackingOwnership();
+        var controller =
+                new FlinkDeploymentController(
+                        null, null, null, null, null, null, null, null, ownership);
+
+        assertThatThrownBy(() -> controller.reconcile(new FlinkDeployment(), null))
+                .isInstanceOf(NullPointerException.class);
+        assertThat(ownership.closed).isTrue();
+    }
+
+    private static class TrackingOwnership implements ResourceOwnership {
+
+        private boolean closed;
+
+        @Override
+        public boolean isOwner(io.fabric8.kubernetes.api.model.HasMetadata resource) {
+            return true;
+        }
+
+        @Override
+        public ReconciliationGuard acquire(io.fabric8.kubernetes.api.model.HasMetadata resource) {
+            return new ReconciliationGuard() {
+                @Override
+                public boolean isAcquired() {
+                    return true;
+                }
+
+                @Override
+                public boolean isValid() {
+                    return true;
+                }
+
+                @Override
+                public void close() {
+                    closed = true;
+                }
+            };
+        }
     }
 }

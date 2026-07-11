@@ -25,6 +25,7 @@ import io.fabric8.kubernetes.api.model.coordination.v1.Lease;
 import io.fabric8.kubernetes.api.model.coordination.v1.LeaseBuilder;
 import io.fabric8.kubernetes.api.model.coordination.v1.LeaseSpecBuilder;
 import io.fabric8.kubernetes.client.KubernetesClient;
+import lombok.Value;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -37,6 +38,7 @@ import java.util.Collections;
 import java.util.Map;
 import java.util.Optional;
 import java.util.TreeMap;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
@@ -51,6 +53,11 @@ public class KubernetesReplicaMembership implements AutoCloseable {
     static final String LABEL_COMPONENT = "flink.apache.org/component";
     static final String LABEL_COMPONENT_VALUE = "reconciliation-sharding-member";
     static final String ANNOTATION_STATE = "flink.apache.org/reconciliation-sharding-state";
+    static final String ANNOTATION_PROTOCOL_VERSION =
+            "flink.apache.org/reconciliation-sharding-protocol-version";
+    static final String ANNOTATION_DRAINED_GENERATION =
+            "flink.apache.org/reconciliation-sharding-drained-generation";
+    static final int PROTOCOL_VERSION = 1;
 
     private final KubernetesClient client;
     private final ReplicaIdentity identity;
@@ -60,7 +67,14 @@ public class KubernetesReplicaMembership implements AutoCloseable {
     private final boolean shutdownExecutor;
 
     private ReplicaState state = ReplicaState.READY;
+    private long drainedGeneration;
+    private Instant lastSuccessfulHeartbeat;
+    private Lease lastSuccessfulLease;
+    private Runnable leaseLostListener = () -> {};
     private ScheduledFuture<?> heartbeatFuture;
+    private boolean started;
+    private boolean heartbeatInProgress;
+    private boolean leaseLossReported;
     private boolean closed;
 
     public KubernetesReplicaMembership(
@@ -94,37 +108,80 @@ public class KubernetesReplicaMembership implements AutoCloseable {
     }
 
     /**
-     * Starts heartbeating this replica as ready. Call this only after controller caches have
-     * synchronized.
+     * Starts heartbeating this replica through the rollout barrier. Call this only after controller
+     * caches have synchronized.
      */
-    public synchronized void start() {
-        if (closed) {
-            throw new IllegalStateException("Replica membership has already been closed.");
-        }
-        if (heartbeatFuture != null) {
-            throw new IllegalStateException("Replica membership has already been started.");
+    public void start() {
+        synchronized (this) {
+            if (closed) {
+                throw new IllegalStateException("Replica membership has already been closed.");
+            }
+            if (started) {
+                throw new IllegalStateException("Replica membership has already been started.");
+            }
+            started = true;
+            // Joining replicas do not become assignment targets until all active memberships
+            // advertise a compatible protocol version.
+            if (state != ReplicaState.DRAINING) {
+                state = ReplicaState.JOINING;
+            }
         }
         heartbeat();
         long heartbeatIntervalMillis = Math.max(1, leaseDuration.toMillis() / 3);
-        heartbeatFuture =
-                executor.scheduleWithFixedDelay(
-                        this::heartbeatSafely,
-                        heartbeatIntervalMillis,
-                        heartbeatIntervalMillis,
-                        TimeUnit.MILLISECONDS);
+        synchronized (this) {
+            if (!closed && !leaseLossReported) {
+                heartbeatFuture =
+                        executor.scheduleWithFixedDelay(
+                                this::heartbeatSafely,
+                                heartbeatIntervalMillis,
+                                heartbeatIntervalMillis,
+                                TimeUnit.MILLISECONDS);
+            }
+        }
+        promoteJoiningReplicaIfCompatible();
     }
 
-    public synchronized void markReady() {
+    public void markReady() {
         updateState(ReplicaState.READY);
     }
 
-    public synchronized void markDraining() {
+    public void markDraining() {
         updateState(ReplicaState.DRAINING);
     }
 
+    public void publishDrainedGeneration(long generation) {
+        boolean heartbeat;
+        synchronized (this) {
+            if (generation <= drainedGeneration) {
+                return;
+            }
+            drainedGeneration = generation;
+            heartbeat = heartbeatFuture != null;
+        }
+        if (heartbeat) {
+            heartbeatSafely();
+        }
+    }
+
+    public synchronized void setLeaseLostListener(Runnable leaseLostListener) {
+        if (started) {
+            throw new IllegalStateException(
+                    "Lease-loss listener must be configured before membership starts.");
+        }
+        this.leaseLostListener =
+                java.util.Objects.requireNonNull(leaseLostListener, "leaseLostListener");
+    }
+
     public Map<String, ReplicaState> getActiveReplicas() {
-        Instant now = clock.instant();
         Map<String, ReplicaState> activeReplicas = new TreeMap<>();
+        getActiveReplicaStatuses()
+                .forEach((replicaId, status) -> activeReplicas.put(replicaId, status.getState()));
+        return Collections.unmodifiableMap(activeReplicas);
+    }
+
+    public Map<String, ReplicaStatus> getActiveReplicaStatuses() {
+        Instant now = clock.instant();
+        Map<String, ReplicaStatus> activeReplicas = new TreeMap<>();
         for (Lease lease :
                 client.leases()
                         .inNamespace(identity.getNamespace())
@@ -132,9 +189,9 @@ public class KubernetesReplicaMembership implements AutoCloseable {
                         .withLabel(LABEL_COMPONENT, LABEL_COMPONENT_VALUE)
                         .list()
                         .getItems()) {
-            var replicaState = replicaState(lease, now);
-            if (replicaState.isPresent()) {
-                activeReplicas.put(lease.getSpec().getHolderIdentity(), replicaState.get());
+            var replicaStatus = replicaStatus(lease, now);
+            if (replicaStatus.isPresent()) {
+                activeReplicas.put(lease.getSpec().getHolderIdentity(), replicaStatus.get());
             } else if (isExpired(lease, now)) {
                 deleteExpiredLease(lease);
             }
@@ -142,38 +199,163 @@ public class KubernetesReplicaMembership implements AutoCloseable {
         return Collections.unmodifiableMap(activeReplicas);
     }
 
-    synchronized void heartbeat() {
-        if (closed) {
+    public boolean hasOtherReadyReplica() {
+        return getActiveReplicaStatuses().entrySet().stream()
+                .anyMatch(
+                        entry ->
+                                !entry.getKey().equals(identity.getReplicaId())
+                                        && entry.getValue().getState() == ReplicaState.READY);
+    }
+
+    void heartbeat() {
+        Runnable continuityLost = null;
+        synchronized (this) {
+            if (closed || leaseLossReported) {
+                return;
+            }
+            if (isLocalLeaseExpired()) {
+                continuityLost = markLeaseLost();
+            } else if (heartbeatInProgress) {
+                return;
+            } else {
+                heartbeatInProgress = true;
+            }
+        }
+        if (continuityLost != null) {
+            continuityLost.run();
             return;
         }
-        var resource =
-                client.leases()
-                        .inNamespace(identity.getNamespace())
-                        .withName(identity.membershipLeaseName());
-        Lease current = resource.get();
-        Lease desired = buildLease(current);
-        if (current == null) {
-            resource.create(desired);
-        } else {
-            client.resource(desired)
-                    .lockResourceVersion(current.getMetadata().getResourceVersion())
-                    .update();
+
+        Runnable postUpdateLeaseLoss = null;
+        try {
+            var resource =
+                    client.leases()
+                            .inNamespace(identity.getNamespace())
+                            .withName(identity.membershipLeaseName());
+            Lease current = resource.get();
+            reportLeaseLossIfExpired();
+            Lease desired;
+            synchronized (this) {
+                if (closed || leaseLossReported) {
+                    return;
+                }
+                desired = buildLease(current);
+            }
+            Lease persisted =
+                    current == null
+                            ? resource.create(desired)
+                            : client.resource(desired)
+                                    .lockResourceVersion(current.getMetadata().getResourceVersion())
+                                    .update();
+            postUpdateLeaseLoss = processPersistedHeartbeat(persisted);
+        } finally {
+            synchronized (this) {
+                heartbeatInProgress = false;
+            }
+            if (postUpdateLeaseLoss != null) {
+                postUpdateLeaseLoss.run();
+            }
         }
     }
 
-    private synchronized void updateState(ReplicaState newState) {
-        state = newState;
-        if (heartbeatFuture != null) {
+    private void updateState(ReplicaState newState) {
+        boolean heartbeat;
+        synchronized (this) {
+            state = newState;
+            heartbeat = heartbeatFuture != null;
+        }
+        if (heartbeat) {
             heartbeat();
         }
     }
 
-    private void heartbeatSafely() {
+    void heartbeatSafely() {
         try {
             heartbeat();
+            promoteJoiningReplicaIfCompatible();
         } catch (Exception e) {
             LOG.warn("Failed to renew reconciliation membership Lease.", e);
+            reportLeaseLossIfExpired();
         }
+    }
+
+    void reportLeaseLossIfExpired() {
+        Runnable continuityLost = null;
+        synchronized (this) {
+            if (closed || leaseLossReported || !isLocalLeaseExpired()) {
+                return;
+            }
+            continuityLost = markLeaseLost();
+        }
+        continuityLost.run();
+    }
+
+    private Runnable markLeaseLost() {
+        leaseLossReported = true;
+        state = ReplicaState.DRAINING;
+        if (heartbeatFuture != null) {
+            heartbeatFuture.cancel(false);
+            heartbeatFuture = null;
+        }
+        return leaseLostListener;
+    }
+
+    synchronized Runnable recordSuccessfulHeartbeat(Lease persisted) {
+        if (closed || leaseLossReported) {
+            return null;
+        }
+        lastSuccessfulHeartbeat = persisted.getSpec().getRenewTime().toInstant();
+        lastSuccessfulLease = persisted;
+        return isLocalLeaseExpired() ? markLeaseLost() : null;
+    }
+
+    Runnable processPersistedHeartbeat(Lease persisted) {
+        Runnable leaseLoss = recordSuccessfulHeartbeat(persisted);
+        boolean discardPersistedLease;
+        synchronized (this) {
+            discardPersistedLease = closed || leaseLossReported;
+        }
+        if (discardPersistedLease) {
+            deleteLeaseBestEffort(persisted);
+        } else {
+            scheduleExpiryWatchdog();
+        }
+        return leaseLoss;
+    }
+
+    void scheduleExpiryWatchdog() {
+        long delayMillis;
+        synchronized (this) {
+            if (closed || leaseLossReported || lastSuccessfulHeartbeat == null) {
+                return;
+            }
+            long remainingNanos =
+                    Duration.between(clock.instant(), lastSuccessfulHeartbeat.plus(leaseDuration))
+                            .toNanos();
+            delayMillis =
+                    remainingNanos <= 0 ? 0 : Math.max(1, (remainingNanos + 999_999) / 1_000_000);
+        }
+        CompletableFuture.delayedExecutor(delayMillis, TimeUnit.MILLISECONDS)
+                .execute(this::reportLeaseLossIfExpired);
+    }
+
+    private void promoteJoiningReplicaIfCompatible() {
+        synchronized (this) {
+            if (closed || leaseLossReported || state != ReplicaState.JOINING) {
+                return;
+            }
+        }
+        boolean compatible =
+                getActiveReplicaStatuses().values().stream()
+                        .allMatch(status -> status.getProtocolVersion() >= PROTOCOL_VERSION);
+        if (compatible) {
+            updateState(ReplicaState.READY);
+        }
+    }
+
+    private boolean isLocalLeaseExpired() {
+        return lastSuccessfulHeartbeat != null
+                && !clock.instant().isBefore(lastSuccessfulHeartbeat.plus(leaseDuration));
     }
 
     private Lease buildLease(Lease current) {
@@ -194,7 +376,9 @@ public class KubernetesReplicaMembership implements AutoCloseable {
                 .withNamespace(identity.getNamespace())
                 .addToLabels(LABEL_OPERATOR_NAME, identity.getOperatorName())
                 .addToLabels(LABEL_COMPONENT, LABEL_COMPONENT_VALUE)
-                .addToAnnotations(ANNOTATION_STATE, state.name());
+                .addToAnnotations(ANNOTATION_STATE, state.name())
+                .addToAnnotations(ANNOTATION_PROTOCOL_VERSION, String.valueOf(PROTOCOL_VERSION))
+                .addToAnnotations(ANNOTATION_DRAINED_GENERATION, String.valueOf(drainedGeneration));
 
         var specBuilder =
                 current == null || current.getSpec() == null
@@ -217,7 +401,7 @@ public class KubernetesReplicaMembership implements AutoCloseable {
         return Math.toIntExact(seconds);
     }
 
-    private static Optional<ReplicaState> replicaState(Lease lease, Instant now) {
+    private static Optional<ReplicaStatus> replicaStatus(Lease lease, Instant now) {
         if (lease.getSpec() == null
                 || lease.getSpec().getHolderIdentity() == null
                 || lease.getSpec().getHolderIdentity().trim().isEmpty()
@@ -240,10 +424,41 @@ public class KubernetesReplicaMembership implements AutoCloseable {
 
         String state = lease.getMetadata().getAnnotations().get(ANNOTATION_STATE);
         try {
-            return Optional.of(ReplicaState.valueOf(state));
+            Map<String, String> annotations = lease.getMetadata().getAnnotations();
+            int protocolVersion =
+                    parseNonNegativeInt(annotations.get(ANNOTATION_PROTOCOL_VERSION), 0);
+            long drainedGeneration =
+                    parseNonNegativeLong(annotations.get(ANNOTATION_DRAINED_GENERATION), 0);
+            ReplicaState replicaState = ReplicaState.valueOf(state);
+            if (replicaState == ReplicaState.INCOMPATIBLE || protocolVersion == 0) {
+                return Optional.of(new ReplicaStatus(ReplicaState.INCOMPATIBLE, 0, 0));
+            }
+            return Optional.of(new ReplicaStatus(replicaState, protocolVersion, drainedGeneration));
         } catch (IllegalArgumentException | NullPointerException ignored) {
             return Optional.empty();
         }
+    }
+
+    private static int parseNonNegativeInt(String value, int defaultValue) {
+        if (value == null) {
+            return defaultValue;
+        }
+        int parsed = Integer.parseInt(value);
+        if (parsed < 0) {
+            throw new IllegalArgumentException("Value must not be negative.");
+        }
+        return parsed;
+    }
+
+    private static long parseNonNegativeLong(String value, long defaultValue) {
+        if (value == null) {
+            return defaultValue;
+        }
+        long parsed = Long.parseLong(value);
+        if (parsed < 0) {
+            throw new IllegalArgumentException("Value must not be negative.");
+        }
+        return parsed;
     }
 
     private static boolean isExpired(Lease lease, Instant now) {
@@ -280,26 +495,46 @@ public class KubernetesReplicaMembership implements AutoCloseable {
             return;
         }
         closed = true;
+        Lease leaseToDelete = lastSuccessfulLease;
         if (heartbeatFuture != null) {
             heartbeatFuture.cancel(false);
             heartbeatFuture = null;
         }
-        try {
-            client.leases()
-                    .inNamespace(identity.getNamespace())
-                    .withName(identity.membershipLeaseName())
-                    .delete();
-        } catch (Exception e) {
-            LOG.warn("Failed to delete reconciliation membership Lease during shutdown.", e);
+        if (leaseToDelete != null) {
+            if (shutdownExecutor) {
+                CompletableFuture.runAsync(() -> deleteLeaseBestEffort(leaseToDelete));
+            } else {
+                deleteLeaseBestEffort(leaseToDelete);
+            }
         }
         if (shutdownExecutor) {
             executor.shutdownNow();
         }
     }
 
+    private void deleteLeaseBestEffort(Lease lease) {
+        try {
+            client.resource(lease)
+                    .lockResourceVersion(lease.getMetadata().getResourceVersion())
+                    .delete();
+        } catch (Exception e) {
+            LOG.warn("Failed to delete reconciliation membership Lease during shutdown.", e);
+        }
+    }
+
     /** Membership state advertised by a live operator replica. */
     public enum ReplicaState {
+        JOINING,
         READY,
-        DRAINING
+        DRAINING,
+        INCOMPATIBLE
+    }
+
+    /** Parsed state advertised by one active replica membership Lease. */
+    @Value
+    public static class ReplicaStatus {
+        ReplicaState state;
+        int protocolVersion;
+        long drainedGeneration;
     }
 }

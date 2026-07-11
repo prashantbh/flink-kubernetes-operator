@@ -135,7 +135,10 @@ public class FlinkOperator {
         if (client == null) {
             this.client =
                     KubernetesClientUtils.getKubernetesClient(
-                            configManager.getOperatorConfiguration(), this.metricGroup);
+                            configManager.getOperatorConfiguration(),
+                            this.metricGroup,
+                            null,
+                            shardingConfiguration.isEnabled());
         } else {
             this.client = client;
         }
@@ -160,7 +163,11 @@ public class FlinkOperator {
         this.listeners = ListenerUtils.discoverListeners(configManager);
         this.eventRecorder = EventRecorder.create(client, listeners);
         this.ctxFactory =
-                new FlinkResourceContextFactory(configManager, metricGroup, eventRecorder);
+                new FlinkResourceContextFactory(
+                        configManager,
+                        metricGroup,
+                        eventRecorder,
+                        shardingConfiguration.isEnabled());
         PluginManager pluginManager = PluginUtils.createPluginManagerFromRootFolder(baseConfig);
         FileSystem.initialize(baseConfig, pluginManager);
         this.operatorHealthService = OperatorHealthService.fromConfig(configManager);
@@ -203,10 +210,7 @@ public class FlinkOperator {
             overrider.withMetrics(new OperatorJosdkMetrics(metricGroup, configManager));
         }
 
-        overrider.withReconciliationTerminationTimeout(
-                Duration.ofSeconds(
-                        conf.get(KubernetesOperatorConfigOptions.OPERATOR_TERMINATION_TIMEOUT)
-                                .toSeconds()));
+        overrider.withReconciliationTerminationTimeout(shutdownPhaseTimeout());
 
         overrider.withStopOnInformerErrorDuringStartup(
                 conf.get(KubernetesOperatorConfigOptions.OPERATOR_STOP_ON_INFORMER_ERROR));
@@ -380,10 +384,24 @@ public class FlinkOperator {
 
     public void stop() {
         RuntimeException stopFailure = null;
+        if (shardingRuntime != null) {
+            Duration timeout = shutdownPhaseTimeout();
+            try {
+                if (!shardingRuntime.drainAndAwait(timeout)) {
+                    LOG.warn("Could not drain reconciliation shard ownership within {}.", timeout);
+                }
+            } catch (RuntimeException drainFailure) {
+                stopFailure = drainFailure;
+            }
+        }
         try {
             operator.stop();
         } catch (RuntimeException operatorStopFailure) {
-            stopFailure = operatorStopFailure;
+            if (stopFailure == null) {
+                stopFailure = operatorStopFailure;
+            } else {
+                stopFailure.addSuppressed(operatorStopFailure);
+            }
         } finally {
             if (shardingRuntime != null) {
                 try {
@@ -400,6 +418,15 @@ public class FlinkOperator {
         if (stopFailure != null) {
             throw stopFailure;
         }
+    }
+
+    private Duration shutdownPhaseTimeout() {
+        Duration configured =
+                baseConfig.get(KubernetesOperatorConfigOptions.OPERATOR_TERMINATION_TIMEOUT);
+        if (!shardingConfiguration.isEnabled()) {
+            return configured;
+        }
+        return Duration.ofMillis(Math.max(1, configured.toMillis() / 2));
     }
 
     public static void main(String... args) {

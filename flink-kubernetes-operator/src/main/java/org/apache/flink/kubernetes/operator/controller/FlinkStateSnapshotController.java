@@ -24,6 +24,7 @@ import org.apache.flink.kubernetes.operator.observer.snapshot.StateSnapshotObser
 import org.apache.flink.kubernetes.operator.reconciler.ReconciliationUtils;
 import org.apache.flink.kubernetes.operator.reconciler.snapshot.StateSnapshotReconciler;
 import org.apache.flink.kubernetes.operator.service.FlinkResourceContextFactory;
+import org.apache.flink.kubernetes.operator.sharding.JosdkMutationFencing;
 import org.apache.flink.kubernetes.operator.sharding.ResourceOwnership;
 import org.apache.flink.kubernetes.operator.utils.EventRecorder;
 import org.apache.flink.kubernetes.operator.utils.EventSourceUtils;
@@ -106,93 +107,112 @@ public class FlinkStateSnapshotController
     @Override
     public UpdateControl<FlinkStateSnapshot> reconcile(
             FlinkStateSnapshot flinkStateSnapshot, Context<FlinkStateSnapshot> josdkContext) {
-        if (!resourceOwnership.isOwner(flinkStateSnapshot)) {
-            return UpdateControl.noUpdate();
+        try (var guard = resourceOwnership.acquire(flinkStateSnapshot)) {
+            if (!guard.isAcquired()) {
+                return UpdateControl.noUpdate();
+            }
+            // status might be null here
+            flinkStateSnapshot.setStatus(
+                    Objects.requireNonNullElseGet(
+                            flinkStateSnapshot.getStatus(), FlinkStateSnapshotStatus::new));
+            var ctx = ctxFactory.getFlinkStateSnapshotContext(flinkStateSnapshot, josdkContext);
+
+            observer.observe(ctx);
+
+            if (validateSnapshot(ctx)) {
+                reconciler.reconcile(ctx);
+            }
+
+            updateLabels(ctx);
+
+            notifyListenersAndMetricManager(ctx);
+            return persistAndConvertToRescheduleOnly(ctx, getUpdateControl(ctx));
         }
-        // status might be null here
-        flinkStateSnapshot.setStatus(
-                Objects.requireNonNullElseGet(
-                        flinkStateSnapshot.getStatus(), FlinkStateSnapshotStatus::new));
-        var ctx = ctxFactory.getFlinkStateSnapshotContext(flinkStateSnapshot, josdkContext);
-
-        observer.observe(ctx);
-
-        if (validateSnapshot(ctx)) {
-            reconciler.reconcile(ctx);
-        }
-
-        updateLabels(ctx);
-
-        notifyListenersAndMetricManager(ctx);
-        return getUpdateControl(ctx);
     }
 
     @Override
     public DeleteControl cleanup(
             FlinkStateSnapshot flinkStateSnapshot, Context<FlinkStateSnapshot> josdkContext) {
-        if (!resourceOwnership.isOwner(flinkStateSnapshot)) {
-            return DeleteControl.noFinalizerRemoval();
-        }
-        var ctx = ctxFactory.getFlinkStateSnapshotContext(flinkStateSnapshot, josdkContext);
-        try {
-            metricManager.onRemove(flinkStateSnapshot);
-            return reconciler.cleanup(ctx);
-        } catch (Exception e) {
-            eventRecorder.triggerSnapshotEvent(
-                    flinkStateSnapshot,
-                    EventRecorder.Type.Warning,
-                    EventRecorder.Reason.CleanupFailed,
-                    EventRecorder.Component.Snapshot,
-                    e.getMessage(),
-                    ctx.getKubernetesClient());
-            LOG.error(
-                    "Error during cleanup of snapshot {}",
-                    flinkStateSnapshot.getMetadata().getName(),
-                    e);
-            return DeleteControl.noFinalizerRemoval()
-                    .rescheduleAfter(ctx.getOperatorConfig().getReconcileInterval().toMillis());
+        try (var guard = resourceOwnership.acquire(flinkStateSnapshot)) {
+            if (!guard.isAcquired()) {
+                return DeleteControl.noFinalizerRemoval();
+            }
+            var ctx = ctxFactory.getFlinkStateSnapshotContext(flinkStateSnapshot, josdkContext);
+            try {
+                metricManager.onRemove(flinkStateSnapshot);
+                return JosdkMutationFencing.completeFinalizerRemoval(
+                        resourceOwnership,
+                        flinkStateSnapshot,
+                        josdkContext,
+                        reconciler.cleanup(ctx));
+            } catch (Exception e) {
+                eventRecorder.triggerSnapshotEvent(
+                        flinkStateSnapshot,
+                        EventRecorder.Type.Warning,
+                        EventRecorder.Reason.CleanupFailed,
+                        EventRecorder.Component.Snapshot,
+                        e.getMessage(),
+                        ctx.getKubernetesClient());
+                LOG.error(
+                        "Error during cleanup of snapshot {}",
+                        flinkStateSnapshot.getMetadata().getName(),
+                        e);
+                return DeleteControl.noFinalizerRemoval()
+                        .rescheduleAfter(ctx.getOperatorConfig().getReconcileInterval().toMillis());
+            }
         }
     }
 
     @Override
     public ErrorStatusUpdateControl<FlinkStateSnapshot> updateErrorStatus(
             FlinkStateSnapshot resource, Context<FlinkStateSnapshot> context, Exception e) {
-        if (!resourceOwnership.isOwner(resource)) {
-            return ErrorStatusUpdateControl.<FlinkStateSnapshot>noStatusUpdate().withNoRetry();
-        }
-        var ctx = ctxFactory.getFlinkStateSnapshotContext(resource, context);
-        ReconciliationUtils.updateForReconciliationError(ctx, e);
+        try (var guard = resourceOwnership.acquire(resource)) {
+            if (!guard.isAcquired()) {
+                return ErrorStatusUpdateControl.<FlinkStateSnapshot>noStatusUpdate().withNoRetry();
+            }
+            var ctx = ctxFactory.getFlinkStateSnapshotContext(resource, context);
+            ReconciliationUtils.updateForReconciliationError(ctx, e);
 
-        var reason =
-                resource.getSpec().isSavepoint()
-                        ? EventRecorder.Reason.SavepointError
-                        : EventRecorder.Reason.CheckpointError;
-        eventRecorder.triggerSnapshotEvent(
-                resource,
-                EventRecorder.Type.Warning,
-                reason,
-                EventRecorder.Component.Snapshot,
-                resource.getStatus().getError(),
-                ctx.getKubernetesClient());
+            var reason =
+                    resource.getSpec().isSavepoint()
+                            ? EventRecorder.Reason.SavepointError
+                            : EventRecorder.Reason.CheckpointError;
+            eventRecorder.triggerSnapshotEvent(
+                    resource,
+                    EventRecorder.Type.Warning,
+                    reason,
+                    EventRecorder.Component.Snapshot,
+                    resource.getStatus().getError(),
+                    ctx.getKubernetesClient());
 
-        if (resource.getStatus().getFailures() > resource.getSpec().getBackoffLimit()) {
+            if (resource.getStatus().getFailures() > resource.getSpec().getBackoffLimit()) {
+                LOG.info(
+                        "Snapshot {} failed and won't be retried as failure count exceeded the backoff limit",
+                        resource.getMetadata().getName());
+                notifyListenersAndMetricManager(ctx);
+                if (resourceOwnership == ResourceOwnership.ALLOW_ALL) {
+                    return ErrorStatusUpdateControl.patchStatus(resource).withNoRetry();
+                }
+                statusRecorder.patchAndCacheStatus(resource, ctx.getKubernetesClient());
+                return ErrorStatusUpdateControl.<FlinkStateSnapshot>noStatusUpdate().withNoRetry();
+            }
+
+            long retrySeconds = 10L * (1L << resource.getStatus().getFailures() - 1);
             LOG.info(
-                    "Snapshot {} failed and won't be retried as failure count exceeded the backoff limit",
-                    resource.getMetadata().getName());
+                    "Snapshot {} failed and will be retried in {} seconds...",
+                    resource.getMetadata().getName(),
+                    retrySeconds);
+            FlinkStateSnapshotUtils.snapshotTriggerPending(resource);
+
             notifyListenersAndMetricManager(ctx);
-            return ErrorStatusUpdateControl.patchStatus(resource).withNoRetry();
+            if (resourceOwnership == ResourceOwnership.ALLOW_ALL) {
+                return ErrorStatusUpdateControl.patchStatus(resource)
+                        .rescheduleAfter(Duration.ofSeconds(retrySeconds));
+            }
+            statusRecorder.patchAndCacheStatus(resource, ctx.getKubernetesClient());
+            return ErrorStatusUpdateControl.<FlinkStateSnapshot>noStatusUpdate()
+                    .rescheduleAfter(Duration.ofSeconds(retrySeconds));
         }
-
-        long retrySeconds = 10L * (1L << resource.getStatus().getFailures() - 1);
-        LOG.info(
-                "Snapshot {} failed and will be retried in {} seconds...",
-                resource.getMetadata().getName(),
-                retrySeconds);
-        FlinkStateSnapshotUtils.snapshotTriggerPending(resource);
-
-        notifyListenersAndMetricManager(ctx);
-        return ErrorStatusUpdateControl.patchStatus(resource)
-                .rescheduleAfter(Duration.ofSeconds(retrySeconds));
     }
 
     @Override
@@ -232,6 +252,25 @@ public class FlinkStateSnapshotController
                 return updateControl.rescheduleAfter(
                         ctx.getOperatorConfig().getReconcileInterval().toMillis());
         }
+    }
+
+    private UpdateControl<FlinkStateSnapshot> persistAndConvertToRescheduleOnly(
+            FlinkStateSnapshotContext ctx, UpdateControl<FlinkStateSnapshot> updateControl) {
+        if (resourceOwnership == ResourceOwnership.ALLOW_ALL) {
+            return updateControl;
+        }
+        var resource = ctx.getResource();
+        if (updateControl.isPatchResource()) {
+            var updated =
+                    ctx.getKubernetesClient().resource(resource).lockResourceVersion().update();
+            resource.getMetadata().setResourceVersion(updated.getMetadata().getResourceVersion());
+        }
+        if (updateControl.isPatchStatus()) {
+            statusRecorder.patchAndCacheStatus(resource, ctx.getKubernetesClient());
+        }
+        var rescheduleOnly = UpdateControl.<FlinkStateSnapshot>noUpdate();
+        updateControl.getScheduleDelay().ifPresent(delay -> rescheduleOnly.rescheduleAfter(delay));
+        return rescheduleOnly;
     }
 
     private void notifyListenersAndMetricManager(FlinkStateSnapshotContext ctx) {

@@ -32,6 +32,7 @@ import org.apache.flink.kubernetes.operator.observer.deployment.FlinkDeploymentO
 import org.apache.flink.kubernetes.operator.reconciler.ReconciliationUtils;
 import org.apache.flink.kubernetes.operator.reconciler.deployment.ReconcilerFactory;
 import org.apache.flink.kubernetes.operator.service.FlinkResourceContextFactory;
+import org.apache.flink.kubernetes.operator.sharding.JosdkMutationFencing;
 import org.apache.flink.kubernetes.operator.sharding.ResourceOwnership;
 import org.apache.flink.kubernetes.operator.utils.EventRecorder;
 import org.apache.flink.kubernetes.operator.utils.EventSourceUtils;
@@ -118,88 +119,95 @@ public class FlinkDeploymentController
 
     @Override
     public DeleteControl cleanup(FlinkDeployment flinkApp, Context josdkContext) {
-        if (!resourceOwnership.isOwner(flinkApp)) {
-            return DeleteControl.noFinalizerRemoval();
-        }
-        if (canaryResourceManager.handleCanaryResourceDeletion(flinkApp)) {
-            return DeleteControl.defaultDelete();
-        }
-        eventRecorder.triggerEvent(
-                flinkApp,
-                EventRecorder.Type.Normal,
-                EventRecorder.Reason.Cleanup,
-                EventRecorder.Component.Operator,
-                "Cleaning up FlinkDeployment",
-                josdkContext.getClient());
-        statusRecorder.updateStatusFromCache(flinkApp);
-        flinkApp.getStatus().setLifecycleState(ResourceLifecycleState.DELETING);
-        var ctx = ctxFactory.getResourceContext(flinkApp, josdkContext);
-        try {
-            observerFactory.getOrCreate(flinkApp).observe(ctx);
-        } catch (Exception err) {
-            LOG.error("Error while observing for cleanup", err);
-        }
+        try (var guard = resourceOwnership.acquire(flinkApp)) {
+            if (!guard.isAcquired()) {
+                return DeleteControl.noFinalizerRemoval();
+            }
+            if (canaryResourceManager.handleCanaryResourceDeletion(flinkApp)) {
+                return JosdkMutationFencing.completeFinalizerRemoval(
+                        resourceOwnership, flinkApp, josdkContext, DeleteControl.defaultDelete());
+            }
+            eventRecorder.triggerEvent(
+                    flinkApp,
+                    EventRecorder.Type.Normal,
+                    EventRecorder.Reason.Cleanup,
+                    EventRecorder.Component.Operator,
+                    "Cleaning up FlinkDeployment",
+                    josdkContext.getClient());
+            statusRecorder.updateStatusFromCache(flinkApp);
+            flinkApp.getStatus().setLifecycleState(ResourceLifecycleState.DELETING);
+            var ctx = ctxFactory.getResourceContext(flinkApp, josdkContext);
+            try {
+                observerFactory.getOrCreate(flinkApp).observe(ctx);
+            } catch (Exception err) {
+                LOG.error("Error while observing for cleanup", err);
+            }
 
-        var deleteControl = reconcilerFactory.getOrCreate(flinkApp).cleanup(ctx);
-        if (deleteControl.isRemoveFinalizer()) {
-            flinkApp.getStatus().setLifecycleState(ResourceLifecycleState.DELETED);
-            statusRecorder.cleanupForDeletion(flinkApp);
-            ctxFactory.cleanup(flinkApp);
-        } else {
-            statusRecorder.patchAndCacheStatus(flinkApp, ctx.getKubernetesClient());
+            var deleteControl = reconcilerFactory.getOrCreate(flinkApp).cleanup(ctx);
+            if (deleteControl.isRemoveFinalizer()) {
+                flinkApp.getStatus().setLifecycleState(ResourceLifecycleState.DELETED);
+                statusRecorder.cleanupForDeletion(flinkApp);
+                ctxFactory.cleanup(flinkApp);
+            } else {
+                statusRecorder.patchAndCacheStatus(flinkApp, ctx.getKubernetesClient());
+            }
+            return JosdkMutationFencing.completeFinalizerRemoval(
+                    resourceOwnership, flinkApp, josdkContext, deleteControl);
         }
-        return deleteControl;
     }
 
     @Override
     public UpdateControl<FlinkDeployment> reconcile(FlinkDeployment flinkApp, Context josdkContext)
             throws Exception {
 
-        if (!resourceOwnership.isOwner(flinkApp)) {
-            return UpdateControl.noUpdate();
-        }
-        if (canaryResourceManager.handleCanaryResourceReconciliation(
-                flinkApp, josdkContext.getClient())) {
-            return UpdateControl.noUpdate();
-        }
-
-        LOG.debug("Starting reconciliation");
-
-        statusRecorder.updateStatusFromCache(flinkApp);
-        FlinkDeployment previousDeployment = ReconciliationUtils.clone(flinkApp);
-        var ctx = ctxFactory.getResourceContext(flinkApp, josdkContext);
-
-        // If we get an unsupported Flink version, trigger event and exit
-        if (!ValidatorUtils.validateSupportedVersion(ctx, eventRecorder)) {
-            return UpdateControl.noUpdate();
-        }
-
-        try {
-            observerFactory.getOrCreate(flinkApp).observe(ctx);
-            if (!validateDeployment(ctx)) {
-                statusRecorder.patchAndCacheStatus(flinkApp, ctx.getKubernetesClient());
-                return ReconciliationUtils.toUpdateControl(
-                        ctx.getOperatorConfig(), flinkApp, previousDeployment, false);
+        try (var guard = resourceOwnership.acquire(flinkApp)) {
+            if (!guard.isAcquired()) {
+                return UpdateControl.noUpdate();
             }
-            statusRecorder.patchAndCacheStatus(flinkApp, ctx.getKubernetesClient());
-            reconcilerFactory.getOrCreate(flinkApp).reconcile(ctx);
-        } catch (UpgradeFailureException ufe) {
-            ReconciliationUtils.updateForReconciliationError(ctx, ufe);
-            triggerErrorEvent(ctx, ufe, ufe.getReason());
-        } catch (DeploymentFailedException dfe) {
-            flinkApp.getStatus().setJobManagerDeploymentStatus(JobManagerDeploymentStatus.ERROR);
-            flinkApp.getStatus().getJobStatus().setState(JobStatus.RECONCILING);
-            ReconciliationUtils.updateForReconciliationError(ctx, dfe);
-            triggerErrorEvent(ctx, dfe, dfe.getReason());
-        } catch (Exception e) {
-            triggerErrorEvent(ctx, e, EventRecorder.Reason.Error.name());
-            throw new ReconciliationException(e);
-        }
+            if (canaryResourceManager.handleCanaryResourceReconciliation(
+                    flinkApp, josdkContext.getClient())) {
+                return UpdateControl.noUpdate();
+            }
 
-        LOG.debug("End of reconciliation");
-        statusRecorder.patchAndCacheStatus(flinkApp, ctx.getKubernetesClient());
-        return ReconciliationUtils.toUpdateControl(
-                ctx.getOperatorConfig(), flinkApp, previousDeployment, true);
+            LOG.debug("Starting reconciliation");
+
+            statusRecorder.updateStatusFromCache(flinkApp);
+            FlinkDeployment previousDeployment = ReconciliationUtils.clone(flinkApp);
+            var ctx = ctxFactory.getResourceContext(flinkApp, josdkContext);
+
+            // If we get an unsupported Flink version, trigger event and exit
+            if (!ValidatorUtils.validateSupportedVersion(ctx, eventRecorder)) {
+                return UpdateControl.noUpdate();
+            }
+
+            try {
+                observerFactory.getOrCreate(flinkApp).observe(ctx);
+                if (!validateDeployment(ctx)) {
+                    statusRecorder.patchAndCacheStatus(flinkApp, ctx.getKubernetesClient());
+                    return ReconciliationUtils.toUpdateControl(
+                            ctx.getOperatorConfig(), flinkApp, previousDeployment, false);
+                }
+                statusRecorder.patchAndCacheStatus(flinkApp, ctx.getKubernetesClient());
+                reconcilerFactory.getOrCreate(flinkApp).reconcile(ctx);
+            } catch (UpgradeFailureException ufe) {
+                ReconciliationUtils.updateForReconciliationError(ctx, ufe);
+                triggerErrorEvent(ctx, ufe, ufe.getReason());
+            } catch (DeploymentFailedException dfe) {
+                flinkApp.getStatus()
+                        .setJobManagerDeploymentStatus(JobManagerDeploymentStatus.ERROR);
+                flinkApp.getStatus().getJobStatus().setState(JobStatus.RECONCILING);
+                ReconciliationUtils.updateForReconciliationError(ctx, dfe);
+                triggerErrorEvent(ctx, dfe, dfe.getReason());
+            } catch (Exception e) {
+                triggerErrorEvent(ctx, e, EventRecorder.Reason.Error.name());
+                throw new ReconciliationException(e);
+            }
+
+            LOG.debug("End of reconciliation");
+            statusRecorder.patchAndCacheStatus(flinkApp, ctx.getKubernetesClient());
+            return ReconciliationUtils.toUpdateControl(
+                    ctx.getOperatorConfig(), flinkApp, previousDeployment, true);
+        }
     }
 
     private void triggerErrorEvent(
@@ -235,11 +243,13 @@ public class FlinkDeploymentController
     @Override
     public ErrorStatusUpdateControl<FlinkDeployment> updateErrorStatus(
             FlinkDeployment flinkDeployment, Context<FlinkDeployment> context, Exception e) {
-        if (!resourceOwnership.isOwner(flinkDeployment)) {
-            return ErrorStatusUpdateControl.<FlinkDeployment>noStatusUpdate().withNoRetry();
+        try (var guard = resourceOwnership.acquire(flinkDeployment)) {
+            if (!guard.isAcquired()) {
+                return ErrorStatusUpdateControl.<FlinkDeployment>noStatusUpdate().withNoRetry();
+            }
+            var ctx = ctxFactory.getResourceContext(flinkDeployment, context);
+            return ReconciliationUtils.toErrorStatusUpdateControl(ctx, e, statusRecorder);
         }
-        var ctx = ctxFactory.getResourceContext(flinkDeployment, context);
-        return ReconciliationUtils.toErrorStatusUpdateControl(ctx, e, statusRecorder);
     }
 
     private boolean validateDeployment(FlinkResourceContext<FlinkDeployment> ctx) {

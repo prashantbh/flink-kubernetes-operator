@@ -28,6 +28,7 @@ import org.apache.flink.kubernetes.operator.observer.Observer;
 import org.apache.flink.kubernetes.operator.reconciler.Reconciler;
 import org.apache.flink.kubernetes.operator.reconciler.ReconciliationUtils;
 import org.apache.flink.kubernetes.operator.service.FlinkResourceContextFactory;
+import org.apache.flink.kubernetes.operator.sharding.JosdkMutationFencing;
 import org.apache.flink.kubernetes.operator.sharding.ResourceOwnership;
 import org.apache.flink.kubernetes.operator.utils.EventRecorder;
 import org.apache.flink.kubernetes.operator.utils.EventSourceUtils;
@@ -112,77 +113,83 @@ public class FlinkSessionJobController
     public UpdateControl<FlinkSessionJob> reconcile(
             FlinkSessionJob flinkSessionJob, Context josdkContext) {
 
-        if (!resourceOwnership.isOwner(flinkSessionJob)) {
-            return UpdateControl.noUpdate();
-        }
-        if (canaryResourceManager.handleCanaryResourceReconciliation(
-                flinkSessionJob, josdkContext.getClient())) {
-            return UpdateControl.noUpdate();
-        }
+        try (var guard = resourceOwnership.acquire(flinkSessionJob)) {
+            if (!guard.isAcquired()) {
+                return UpdateControl.noUpdate();
+            }
+            if (canaryResourceManager.handleCanaryResourceReconciliation(
+                    flinkSessionJob, josdkContext.getClient())) {
+                return UpdateControl.noUpdate();
+            }
 
-        LOG.info("Starting reconciliation");
+            LOG.info("Starting reconciliation");
 
-        statusRecorder.updateStatusFromCache(flinkSessionJob);
-        FlinkSessionJob previousJob = ReconciliationUtils.clone(flinkSessionJob);
-        var ctx = ctxFactory.getResourceContext(flinkSessionJob, josdkContext);
+            statusRecorder.updateStatusFromCache(flinkSessionJob);
+            FlinkSessionJob previousJob = ReconciliationUtils.clone(flinkSessionJob);
+            var ctx = ctxFactory.getResourceContext(flinkSessionJob, josdkContext);
 
-        // If we get an unsupported Flink version, trigger event and exit
-        if (!ValidatorUtils.validateSupportedVersion(ctx, eventRecorder)) {
-            return UpdateControl.noUpdate();
-        }
+            // If we get an unsupported Flink version, trigger event and exit
+            if (!ValidatorUtils.validateSupportedVersion(ctx, eventRecorder)) {
+                return UpdateControl.noUpdate();
+            }
 
-        observer.observe(ctx);
-        if (!validateSessionJob(ctx)) {
+            observer.observe(ctx);
+            if (!validateSessionJob(ctx)) {
+                statusRecorder.patchAndCacheStatus(flinkSessionJob, ctx.getKubernetesClient());
+                return ReconciliationUtils.toUpdateControl(
+                        ctx.getOperatorConfig(), flinkSessionJob, previousJob, false);
+            }
+
+            try {
+                statusRecorder.patchAndCacheStatus(flinkSessionJob, ctx.getKubernetesClient());
+                reconciler.reconcile(ctx);
+            } catch (Exception e) {
+                triggerErrorEvent(ctx, e);
+                throw new ReconciliationException(e);
+            }
             statusRecorder.patchAndCacheStatus(flinkSessionJob, ctx.getKubernetesClient());
             return ReconciliationUtils.toUpdateControl(
-                    ctx.getOperatorConfig(), flinkSessionJob, previousJob, false);
+                    ctx.getOperatorConfig(), flinkSessionJob, previousJob, true);
         }
-
-        try {
-            statusRecorder.patchAndCacheStatus(flinkSessionJob, ctx.getKubernetesClient());
-            reconciler.reconcile(ctx);
-        } catch (Exception e) {
-            triggerErrorEvent(ctx, e);
-            throw new ReconciliationException(e);
-        }
-        statusRecorder.patchAndCacheStatus(flinkSessionJob, ctx.getKubernetesClient());
-        return ReconciliationUtils.toUpdateControl(
-                ctx.getOperatorConfig(), flinkSessionJob, previousJob, true);
     }
 
     @Override
     public DeleteControl cleanup(FlinkSessionJob sessionJob, Context josdkContext) {
-        if (!resourceOwnership.isOwner(sessionJob)) {
-            return DeleteControl.noFinalizerRemoval();
-        }
-        if (canaryResourceManager.handleCanaryResourceDeletion(sessionJob)) {
-            return DeleteControl.defaultDelete();
-        }
-        eventRecorder.triggerEvent(
-                sessionJob,
-                EventRecorder.Type.Normal,
-                EventRecorder.Reason.Cleanup,
-                EventRecorder.Component.Operator,
-                "Cleaning up FlinkSessionJob",
-                josdkContext.getClient());
-        statusRecorder.updateStatusFromCache(sessionJob);
-        sessionJob.getStatus().setLifecycleState(ResourceLifecycleState.DELETING);
-        var ctx = ctxFactory.getResourceContext(sessionJob, josdkContext);
-        try {
-            observer.observe(ctx);
-        } catch (Exception err) {
-            LOG.error("Error while observing for cleanup", err);
-        }
+        try (var guard = resourceOwnership.acquire(sessionJob)) {
+            if (!guard.isAcquired()) {
+                return DeleteControl.noFinalizerRemoval();
+            }
+            if (canaryResourceManager.handleCanaryResourceDeletion(sessionJob)) {
+                return JosdkMutationFencing.completeFinalizerRemoval(
+                        resourceOwnership, sessionJob, josdkContext, DeleteControl.defaultDelete());
+            }
+            eventRecorder.triggerEvent(
+                    sessionJob,
+                    EventRecorder.Type.Normal,
+                    EventRecorder.Reason.Cleanup,
+                    EventRecorder.Component.Operator,
+                    "Cleaning up FlinkSessionJob",
+                    josdkContext.getClient());
+            statusRecorder.updateStatusFromCache(sessionJob);
+            sessionJob.getStatus().setLifecycleState(ResourceLifecycleState.DELETING);
+            var ctx = ctxFactory.getResourceContext(sessionJob, josdkContext);
+            try {
+                observer.observe(ctx);
+            } catch (Exception err) {
+                LOG.error("Error while observing for cleanup", err);
+            }
 
-        var deleteControl = reconciler.cleanup(ctx);
-        if (deleteControl.isRemoveFinalizer()) {
-            sessionJob.getStatus().setLifecycleState(ResourceLifecycleState.DELETED);
-            ctxFactory.cleanup(sessionJob);
-            statusRecorder.cleanupForDeletion(sessionJob);
-        } else {
-            statusRecorder.patchAndCacheStatus(sessionJob, ctx.getKubernetesClient());
+            var deleteControl = reconciler.cleanup(ctx);
+            if (deleteControl.isRemoveFinalizer()) {
+                sessionJob.getStatus().setLifecycleState(ResourceLifecycleState.DELETED);
+                ctxFactory.cleanup(sessionJob);
+                statusRecorder.cleanupForDeletion(sessionJob);
+            } else {
+                statusRecorder.patchAndCacheStatus(sessionJob, ctx.getKubernetesClient());
+            }
+            return JosdkMutationFencing.completeFinalizerRemoval(
+                    resourceOwnership, sessionJob, josdkContext, deleteControl);
         }
-        return deleteControl;
     }
 
     private void triggerErrorEvent(FlinkResourceContext<?> ctx, Exception e) {
@@ -198,11 +205,13 @@ public class FlinkSessionJobController
     @Override
     public ErrorStatusUpdateControl<FlinkSessionJob> updateErrorStatus(
             FlinkSessionJob sessionJob, Context<FlinkSessionJob> context, Exception e) {
-        if (!resourceOwnership.isOwner(sessionJob)) {
-            return ErrorStatusUpdateControl.<FlinkSessionJob>noStatusUpdate().withNoRetry();
+        try (var guard = resourceOwnership.acquire(sessionJob)) {
+            if (!guard.isAcquired()) {
+                return ErrorStatusUpdateControl.<FlinkSessionJob>noStatusUpdate().withNoRetry();
+            }
+            var ctx = ctxFactory.getResourceContext(sessionJob, context);
+            return ReconciliationUtils.toErrorStatusUpdateControl(ctx, e, statusRecorder);
         }
-        var ctx = ctxFactory.getResourceContext(sessionJob, context);
-        return ReconciliationUtils.toErrorStatusUpdateControl(ctx, e, statusRecorder);
     }
 
     @Override
