@@ -22,12 +22,15 @@ import org.apache.flink.kubernetes.operator.api.FlinkDeployment;
 
 import io.fabric8.kubernetes.api.model.ObjectMetaBuilder;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -215,14 +218,239 @@ class ShardOwnershipManagerTest {
         var assignment = new ShardAssignment(1, 2, Map.of(0, REPLICA_ID, 1, "replica-2"));
         FlinkDeployment resource = resourceForShard(0, 2);
 
-        assertThatThrownBy(() -> manager.updateAssignment(stable(assignment)))
-                .isInstanceOf(IllegalStateException.class)
-                .hasMessage("enqueue failed");
+        manager.updateAssignment(stable(assignment));
 
         assertThat(manager.isOwner(resource)).isTrue();
         assertThat(retryDelivered.await(5, TimeUnit.SECONDS)).isTrue();
         assertThat(notifications).hasSize(2);
         manager.close();
+    }
+
+    @Test
+    void testNewAssignmentDuringRetryDoesNotLoseAcquiredShards() {
+        var notifications = new ArrayList<ShardOwnershipChange>();
+        var retryExecutor = Executors.newSingleThreadScheduledExecutor();
+        var manager =
+                new ShardOwnershipManager(
+                        REPLICA_ID,
+                        null,
+                        change -> {
+                            notifications.add(change);
+                            if (notifications.size() == 1) {
+                                throw new IllegalStateException("enqueue failed");
+                            }
+                        },
+                        retryExecutor,
+                        true,
+                        Duration.ofMinutes(1));
+        var firstAssignment = new ShardAssignment(1, 2, Map.of(0, REPLICA_ID, 1, "replica-2"));
+        var secondAssignment = new ShardAssignment(2, 2, Map.of(0, REPLICA_ID, 1, REPLICA_ID));
+
+        manager.updateAssignment(stable(firstAssignment));
+        manager.updateAssignment(stable(secondAssignment));
+
+        assertThat(notifications).hasSize(2);
+        assertThat(notifications.get(0).getAcquiredShards()).containsExactly(0);
+        assertThat(notifications.get(1).getAcquiredShards()).containsExactlyInAnyOrder(0, 1);
+        manager.close();
+    }
+
+    @Test
+    void testAssignmentDuringFailedDeliveryDropsStaleShardAndKeepsNewShard() throws Exception {
+        var listenerStarted = new CountDownLatch(1);
+        var releaseListener = new CountDownLatch(1);
+        var retryDelivered = new CountDownLatch(1);
+        var notifications = new java.util.concurrent.CopyOnWriteArrayList<ShardOwnershipChange>();
+        var attempts = new AtomicInteger();
+        var retryExecutor = Executors.newSingleThreadScheduledExecutor();
+        var updateExecutor = Executors.newSingleThreadExecutor();
+        var manager =
+                new ShardOwnershipManager(
+                        REPLICA_ID,
+                        null,
+                        change -> {
+                            notifications.add(change);
+                            if (attempts.incrementAndGet() == 1) {
+                                listenerStarted.countDown();
+                                await(releaseListener);
+                                throw new IllegalStateException("enqueue failed");
+                            }
+                            retryDelivered.countDown();
+                        },
+                        retryExecutor,
+                        true,
+                        Duration.ofMillis(1));
+        var firstAssignment = new ShardAssignment(1, 2, Map.of(0, REPLICA_ID, 1, "replica-2"));
+        var secondAssignment = new ShardAssignment(2, 2, Map.of(0, "replica-2", 1, REPLICA_ID));
+
+        var firstUpdate =
+                updateExecutor.submit(() -> manager.updateAssignment(stable(firstAssignment)));
+        assertThat(listenerStarted.await(5, TimeUnit.SECONDS)).isTrue();
+        manager.updateAssignment(stable(secondAssignment));
+        releaseListener.countDown();
+
+        firstUpdate.get(5, TimeUnit.SECONDS);
+        assertThat(retryDelivered.await(5, TimeUnit.SECONDS)).isTrue();
+        assertThat(notifications).hasSize(2);
+        assertThat(notifications.get(1).getAssignment()).isEqualTo(secondAssignment);
+        assertThat(notifications.get(1).getAcquiredShards()).containsExactly(1);
+        manager.close();
+        updateExecutor.shutdownNow();
+    }
+
+    @Test
+    void testRepeatedListenerFailuresAreRetriedSerially() throws InterruptedException {
+        var attempts = new AtomicInteger();
+        var delivered = new CountDownLatch(1);
+        var retryExecutor = Executors.newSingleThreadScheduledExecutor();
+        var manager =
+                new ShardOwnershipManager(
+                        REPLICA_ID,
+                        null,
+                        ignored -> {
+                            if (attempts.incrementAndGet() < 3) {
+                                throw new IllegalStateException("enqueue failed");
+                            }
+                            delivered.countDown();
+                        },
+                        retryExecutor,
+                        true,
+                        Duration.ofMillis(1));
+
+        manager.updateAssignment(
+                stable(new ShardAssignment(1, 2, Map.of(0, REPLICA_ID, 1, "replica-2"))));
+
+        assertThat(delivered.await(5, TimeUnit.SECONDS)).isTrue();
+        assertThat(attempts).hasValue(3);
+        manager.close();
+    }
+
+    @ParameterizedTest
+    @EnumSource(OwnershipLifecycleOperation.class)
+    void testFailedListenerIsNotRetriedAfterOwnershipStops(OwnershipLifecycleOperation operation)
+            throws Exception {
+        var listenerStarted = new CountDownLatch(1);
+        var releaseListener = new CountDownLatch(1);
+        var attempts = new AtomicInteger();
+        var retryExecutor = Executors.newSingleThreadScheduledExecutor();
+        var updateExecutor = Executors.newSingleThreadExecutor();
+        var manager =
+                new ShardOwnershipManager(
+                        REPLICA_ID,
+                        null,
+                        ignored -> {
+                            attempts.incrementAndGet();
+                            listenerStarted.countDown();
+                            await(releaseListener);
+                            throw new IllegalStateException("enqueue failed");
+                        },
+                        retryExecutor,
+                        true,
+                        Duration.ofMillis(1));
+
+        var update =
+                updateExecutor.submit(
+                        () ->
+                                manager.updateAssignment(
+                                        stable(
+                                                new ShardAssignment(
+                                                        1,
+                                                        2,
+                                                        Map.of(0, REPLICA_ID, 1, "replica-2")))));
+        assertThat(listenerStarted.await(5, TimeUnit.SECONDS)).isTrue();
+        operation.apply(manager);
+        releaseListener.countDown();
+
+        update.get(5, TimeUnit.SECONDS);
+        Thread.sleep(50);
+        assertThat(attempts).hasValue(1);
+        manager.close();
+        updateExecutor.shutdownNow();
+    }
+
+    @Test
+    void testListenerErrorIsPropagatedWithoutRetry() throws InterruptedException {
+        var attempts = new AtomicInteger();
+        var retryExecutor = Executors.newSingleThreadScheduledExecutor();
+        var manager =
+                new ShardOwnershipManager(
+                        REPLICA_ID,
+                        null,
+                        ignored -> {
+                            attempts.incrementAndGet();
+                            throw new AssertionError("fatal listener failure");
+                        },
+                        retryExecutor,
+                        true,
+                        Duration.ofMillis(1));
+
+        assertThatThrownBy(
+                        () ->
+                                manager.updateAssignment(
+                                        stable(
+                                                new ShardAssignment(
+                                                        1,
+                                                        2,
+                                                        Map.of(0, REPLICA_ID, 1, "replica-2")))))
+                .isInstanceOf(AssertionError.class)
+                .hasMessage("fatal listener failure");
+        Thread.sleep(50);
+        assertThat(attempts).hasValue(1);
+        manager.close();
+    }
+
+    @ParameterizedTest
+    @EnumSource(ConcurrentOwnershipOperation.class)
+    void testBlockingOwnershipListenerDoesNotBlockOwnershipOperations(
+            ConcurrentOwnershipOperation operation) throws Exception {
+        var listenerStarted = new CountDownLatch(1);
+        var releaseListener = new CountDownLatch(1);
+        var notificationCount = new AtomicInteger();
+        ExecutorService executor = Executors.newFixedThreadPool(3);
+        var manager =
+                new ShardOwnershipManager(
+                        REPLICA_ID,
+                        null,
+                        ignored -> {
+                            if (notificationCount.incrementAndGet() == 2) {
+                                listenerStarted.countDown();
+                                await(releaseListener);
+                            }
+                        });
+        var initialAssignment = new ShardAssignment(1, 2, Map.of(0, REPLICA_ID, 1, "replica-2"));
+        var expandedOwnership = new ShardAssignment(2, 2, Map.of(0, REPLICA_ID, 1, REPLICA_ID));
+        FlinkDeployment resource = resourceForShard(0, 2);
+
+        manager.updateAssignment(stable(initialAssignment));
+        var guardAcquired = new CountDownLatch(1);
+        var releaseGuard = new CountDownLatch(1);
+        var guardFuture =
+                operation == ConcurrentOwnershipOperation.RELEASE_GUARD
+                        ? executor.submit(
+                                () -> {
+                                    try (var ignored = manager.acquire(resource)) {
+                                        guardAcquired.countDown();
+                                        await(releaseGuard);
+                                    }
+                                })
+                        : null;
+        if (guardFuture != null) {
+            assertThat(guardAcquired.await(5, TimeUnit.SECONDS)).isTrue();
+        }
+        var updateFuture =
+                executor.submit(() -> manager.updateAssignment(stable(expandedOwnership)));
+        assertThat(listenerStarted.await(5, TimeUnit.SECONDS)).isTrue();
+
+        if (guardFuture != null) {
+            releaseGuard.countDown();
+            guardFuture.get(1, TimeUnit.SECONDS);
+        } else {
+            executor.submit(manager::fence).get(1, TimeUnit.SECONDS);
+        }
+        releaseListener.countDown();
+        updateFuture.get(5, TimeUnit.SECONDS);
+        manager.close();
+        executor.shutdownNow();
     }
 
     @Test
@@ -319,5 +547,38 @@ class ShardOwnershipManagerTest {
             }
         }
         throw new AssertionError("Could not find a resource for shard " + targetShard);
+    }
+
+    private static void await(CountDownLatch latch) {
+        try {
+            if (!latch.await(5, TimeUnit.SECONDS)) {
+                throw new AssertionError("Timed out waiting for test latch.");
+            }
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError("Interrupted while waiting for test latch.", interrupted);
+        }
+    }
+
+    private enum ConcurrentOwnershipOperation {
+        RELEASE_GUARD,
+        FENCE
+    }
+
+    private enum OwnershipLifecycleOperation {
+        FENCE {
+            @Override
+            void apply(ShardOwnershipManager manager) {
+                manager.fence();
+            }
+        },
+        CLOSE {
+            @Override
+            void apply(ShardOwnershipManager manager) {
+                manager.close();
+            }
+        };
+
+        abstract void apply(ShardOwnershipManager manager);
     }
 }

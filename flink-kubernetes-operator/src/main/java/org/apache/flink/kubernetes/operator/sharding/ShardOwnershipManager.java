@@ -61,7 +61,9 @@ public class ShardOwnershipManager implements ResourceOwnership, AutoCloseable {
     private long outgoingGeneration;
     private long publishedDrainedGeneration;
     private ShardOwnershipChange pendingOwnershipChange;
+    private boolean ownershipChangeDeliveryInProgress;
     private ScheduledFuture<?> retryFuture;
+    private long retryGeneration;
     private SharedIndexInformer<ConfigMap> assignmentInformer;
     private volatile boolean replicaDraining;
     private boolean fenced;
@@ -179,13 +181,21 @@ public class ShardOwnershipManager implements ResourceOwnership, AutoCloseable {
             }
             return;
         }
-        Long drainedGeneration = updateAssignmentLocked(update);
+        Long drainedGeneration;
+        boolean deliverOwnershipChange;
+        synchronized (this) {
+            drainedGeneration = updateAssignmentLocked(update);
+            deliverOwnershipChange = pendingOwnershipChange != null && retryFuture == null;
+        }
         if (drainedGeneration != null) {
             drainedGenerationPublisher.accept(drainedGeneration);
         }
+        if (deliverOwnershipChange) {
+            deliverPendingOwnershipChanges();
+        }
     }
 
-    private synchronized Long updateAssignmentLocked(Optional<ShardAssignmentState> update) {
+    private Long updateAssignmentLocked(Optional<ShardAssignmentState> update) {
         if (closed || fenced) {
             return null;
         }
@@ -215,41 +225,81 @@ public class ShardOwnershipManager implements ResourceOwnership, AutoCloseable {
         if (!acquired.isEmpty()) {
             pendingOwnershipChange =
                     new ShardOwnershipChange(next.getAssignment(), Set.copyOf(acquired));
-            try {
-                deliverPendingOwnershipChange();
-            } catch (RuntimeException | Error listenerFailure) {
-                scheduleRetry();
-                throw listenerFailure;
-            }
         }
         return drainedGeneration;
     }
 
-    private void retryPendingOwnershipChange() {
+    private void retryPendingOwnershipChange(long scheduledRetryGeneration) {
         synchronized (this) {
-            retryFuture = null;
-            if (closed || pendingOwnershipChange == null) {
+            if (scheduledRetryGeneration != retryGeneration) {
                 return;
             }
+            retryFuture = null;
+        }
+        deliverPendingOwnershipChanges();
+    }
+
+    private void deliverPendingOwnershipChanges() {
+        while (true) {
+            ShardOwnershipChange ownershipChange;
+            synchronized (this) {
+                if (closed
+                        || pendingOwnershipChange == null
+                        || ownershipChangeDeliveryInProgress
+                        || retryFuture != null) {
+                    return;
+                }
+                ownershipChange = pendingOwnershipChange;
+                pendingOwnershipChange = null;
+                ownershipChangeDeliveryInProgress = true;
+            }
+
+            boolean delivered = false;
+            boolean retryableFailure = false;
             try {
-                deliverPendingOwnershipChange();
-            } catch (RuntimeException retryFailure) {
-                LOG.warn("Failed to enqueue resources from newly acquired shards.", retryFailure);
-                scheduleRetry();
+                ownershipChangeListener.accept(ownershipChange);
+                delivered = true;
+            } catch (RuntimeException listenerFailure) {
+                retryableFailure = true;
+                LOG.warn(
+                        "Failed to enqueue resources from newly acquired shards.", listenerFailure);
+            } finally {
+                synchronized (this) {
+                    ownershipChangeDeliveryInProgress = false;
+                    if (retryableFailure && !closed && !fenced) {
+                        mergePendingOwnershipChange(ownershipChange);
+                        scheduleRetry();
+                    }
+                }
+            }
+
+            if (!delivered) {
+                return;
             }
         }
     }
 
-    private void deliverPendingOwnershipChange() {
-        ownershipChangeListener.accept(pendingOwnershipChange);
-        pendingOwnershipChange = null;
+    private void mergePendingOwnershipChange(ShardOwnershipChange failedChange) {
+        if (currentState == null) {
+            return;
+        }
+        Set<Integer> acquired = admittedShards(currentState);
+        acquired.retainAll(failedChange.getAcquiredShards());
+        if (pendingOwnershipChange != null) {
+            acquired.addAll(pendingOwnershipChange.getAcquiredShards());
+        }
+        if (!acquired.isEmpty()) {
+            pendingOwnershipChange =
+                    new ShardOwnershipChange(currentState.getAssignment(), Set.copyOf(acquired));
+        }
     }
 
     private void scheduleRetry() {
         if (!closed && retryFuture == null) {
+            long scheduledRetryGeneration = ++retryGeneration;
             retryFuture =
                     retryExecutor.schedule(
-                            this::retryPendingOwnershipChange,
+                            () -> retryPendingOwnershipChange(scheduledRetryGeneration),
                             retryDelay.toMillis(),
                             TimeUnit.MILLISECONDS);
         }
@@ -257,6 +307,7 @@ public class ShardOwnershipManager implements ResourceOwnership, AutoCloseable {
 
     private void clearPendingOwnershipChange() {
         pendingOwnershipChange = null;
+        retryGeneration++;
         if (retryFuture != null) {
             retryFuture.cancel(false);
             retryFuture = null;
