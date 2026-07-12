@@ -240,6 +240,9 @@ public class ShardCoordinator implements AutoCloseable {
                         readyReplicas.add(replicaId);
                     }
                 });
+        if (leadershipCurrent.getAsBoolean()) {
+            membership.reapExpiredReplicaLeases();
+        }
         if (readyReplicas.isEmpty()) {
             LOG.warn("No ready replicas are available for shard assignment.");
             return;

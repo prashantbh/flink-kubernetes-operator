@@ -38,7 +38,6 @@ import java.util.Collections;
 import java.util.Map;
 import java.util.Optional;
 import java.util.TreeMap;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
@@ -63,8 +62,9 @@ public class KubernetesReplicaMembership implements AutoCloseable {
     private final ReplicaIdentity identity;
     private final Duration leaseDuration;
     private final Clock clock;
-    private final ScheduledExecutorService executor;
-    private final boolean shutdownExecutor;
+    private final ScheduledExecutorService heartbeatExecutor;
+    private final ScheduledExecutorService watchdogExecutor;
+    private final boolean shutdownExecutors;
 
     private ReplicaState state = ReplicaState.READY;
     private long drainedGeneration;
@@ -72,6 +72,8 @@ public class KubernetesReplicaMembership implements AutoCloseable {
     private Lease lastSuccessfulLease;
     private Runnable leaseLostListener = () -> {};
     private ScheduledFuture<?> heartbeatFuture;
+    private ScheduledFuture<?> expiryWatchdogFuture;
+    private long expiryWatchdogGeneration;
     private boolean started;
     private boolean heartbeatInProgress;
     private boolean leaseLossReported;
@@ -85,7 +87,9 @@ public class KubernetesReplicaMembership implements AutoCloseable {
                 leaseDuration,
                 Clock.systemUTC(),
                 Executors.newSingleThreadScheduledExecutor(
-                        new ExecutorThreadFactory("reconciliation-sharding-membership")),
+                        new ExecutorThreadFactory("reconciliation-sharding-membership-heartbeat")),
+                Executors.newSingleThreadScheduledExecutor(
+                        new ExecutorThreadFactory("reconciliation-sharding-membership-watchdog")),
                 true);
     }
 
@@ -96,6 +100,17 @@ public class KubernetesReplicaMembership implements AutoCloseable {
             Clock clock,
             ScheduledExecutorService executor,
             boolean shutdownExecutor) {
+        this(client, identity, leaseDuration, clock, executor, executor, shutdownExecutor);
+    }
+
+    KubernetesReplicaMembership(
+            KubernetesClient client,
+            ReplicaIdentity identity,
+            Duration leaseDuration,
+            Clock clock,
+            ScheduledExecutorService heartbeatExecutor,
+            ScheduledExecutorService watchdogExecutor,
+            boolean shutdownExecutors) {
         if (leaseDuration.isZero() || leaseDuration.isNegative()) {
             throw new IllegalArgumentException("Lease duration must be greater than zero.");
         }
@@ -103,8 +118,9 @@ public class KubernetesReplicaMembership implements AutoCloseable {
         this.identity = identity;
         this.leaseDuration = leaseDuration;
         this.clock = clock;
-        this.executor = executor;
-        this.shutdownExecutor = shutdownExecutor;
+        this.heartbeatExecutor = heartbeatExecutor;
+        this.watchdogExecutor = watchdogExecutor;
+        this.shutdownExecutors = shutdownExecutors;
     }
 
     /**
@@ -131,7 +147,7 @@ public class KubernetesReplicaMembership implements AutoCloseable {
         synchronized (this) {
             if (!closed && !leaseLossReported) {
                 heartbeatFuture =
-                        executor.scheduleWithFixedDelay(
+                        heartbeatExecutor.scheduleWithFixedDelay(
                                 this::heartbeatSafely,
                                 heartbeatIntervalMillis,
                                 heartbeatIntervalMillis,
@@ -192,11 +208,24 @@ public class KubernetesReplicaMembership implements AutoCloseable {
             var replicaStatus = replicaStatus(lease, now);
             if (replicaStatus.isPresent()) {
                 activeReplicas.put(lease.getSpec().getHolderIdentity(), replicaStatus.get());
-            } else if (isExpired(lease, now)) {
-                deleteExpiredLease(lease);
             }
         }
         return Collections.unmodifiableMap(activeReplicas);
+    }
+
+    /** Deletes expired replica Leases. This must only be invoked by the elected coordinator. */
+    public void reapExpiredReplicaLeases() {
+        Instant now = clock.instant();
+        client
+                .leases()
+                .inNamespace(identity.getNamespace())
+                .withLabel(LABEL_OPERATOR_NAME, identity.getOperatorName())
+                .withLabel(LABEL_COMPONENT, LABEL_COMPONENT_VALUE)
+                .list()
+                .getItems()
+                .stream()
+                .filter(lease -> isExpired(lease, now))
+                .forEach(this::deleteExpiredLease);
     }
 
     public boolean hasOtherReadyReplica() {
@@ -297,6 +326,7 @@ public class KubernetesReplicaMembership implements AutoCloseable {
             heartbeatFuture.cancel(false);
             heartbeatFuture = null;
         }
+        cancelExpiryWatchdog();
         return leaseLostListener;
     }
 
@@ -325,18 +355,42 @@ public class KubernetesReplicaMembership implements AutoCloseable {
 
     void scheduleExpiryWatchdog() {
         long delayMillis;
+        long scheduledGeneration;
         synchronized (this) {
             if (closed || leaseLossReported || lastSuccessfulHeartbeat == null) {
                 return;
             }
+            cancelExpiryWatchdog();
             long remainingNanos =
                     Duration.between(clock.instant(), lastSuccessfulHeartbeat.plus(leaseDuration))
                             .toNanos();
             delayMillis =
                     remainingNanos <= 0 ? 0 : Math.max(1, (remainingNanos + 999_999) / 1_000_000);
+            scheduledGeneration = ++expiryWatchdogGeneration;
+            expiryWatchdogFuture =
+                    watchdogExecutor.schedule(
+                            () -> runExpiryWatchdog(scheduledGeneration),
+                            delayMillis,
+                            TimeUnit.MILLISECONDS);
         }
-        CompletableFuture.delayedExecutor(delayMillis, TimeUnit.MILLISECONDS)
-                .execute(this::reportLeaseLossIfExpired);
+    }
+
+    private void runExpiryWatchdog(long scheduledGeneration) {
+        synchronized (this) {
+            if (scheduledGeneration != expiryWatchdogGeneration) {
+                return;
+            }
+            expiryWatchdogFuture = null;
+        }
+        reportLeaseLossIfExpired();
+    }
+
+    private void cancelExpiryWatchdog() {
+        expiryWatchdogGeneration++;
+        if (expiryWatchdogFuture != null) {
+            expiryWatchdogFuture.cancel(false);
+            expiryWatchdogFuture = null;
+        }
     }
 
     private void promoteJoiningReplicaIfCompatible() {
@@ -416,15 +470,14 @@ public class KubernetesReplicaMembership implements AutoCloseable {
                         .getRenewTime()
                         .plusSeconds(lease.getSpec().getLeaseDurationSeconds())
                         .toInstant();
-        if (!expiresAt.isAfter(now)
-                || lease.getMetadata() == null
-                || lease.getMetadata().getAnnotations() == null) {
+        if (!expiresAt.isAfter(now) || lease.getMetadata() == null) {
             return java.util.Optional.empty();
         }
 
-        String state = lease.getMetadata().getAnnotations().get(ANNOTATION_STATE);
+        Map<String, String> annotations =
+                Optional.ofNullable(lease.getMetadata().getAnnotations()).orElse(Map.of());
+        String state = annotations.get(ANNOTATION_STATE);
         try {
-            Map<String, String> annotations = lease.getMetadata().getAnnotations();
             int protocolVersion =
                     parseNonNegativeInt(annotations.get(ANNOTATION_PROTOCOL_VERSION), 0);
             long drainedGeneration =
@@ -435,7 +488,7 @@ public class KubernetesReplicaMembership implements AutoCloseable {
             }
             return Optional.of(new ReplicaStatus(replicaState, protocolVersion, drainedGeneration));
         } catch (IllegalArgumentException | NullPointerException ignored) {
-            return Optional.empty();
+            return Optional.of(new ReplicaStatus(ReplicaState.INCOMPATIBLE, 0, 0));
         }
     }
 
@@ -490,25 +543,28 @@ public class KubernetesReplicaMembership implements AutoCloseable {
     }
 
     @Override
-    public synchronized void close() {
-        if (closed) {
-            return;
+    public void close() {
+        Lease leaseToDelete;
+        synchronized (this) {
+            if (closed) {
+                return;
+            }
+            closed = true;
+            leaseToDelete = lastSuccessfulLease;
+            if (heartbeatFuture != null) {
+                heartbeatFuture.cancel(false);
+                heartbeatFuture = null;
+            }
+            cancelExpiryWatchdog();
         }
-        closed = true;
-        Lease leaseToDelete = lastSuccessfulLease;
-        if (heartbeatFuture != null) {
-            heartbeatFuture.cancel(false);
-            heartbeatFuture = null;
-        }
-        if (leaseToDelete != null) {
-            if (shutdownExecutor) {
-                CompletableFuture.runAsync(() -> deleteLeaseBestEffort(leaseToDelete));
-            } else {
-                deleteLeaseBestEffort(leaseToDelete);
+        if (shutdownExecutors) {
+            heartbeatExecutor.shutdownNow();
+            if (watchdogExecutor != heartbeatExecutor) {
+                watchdogExecutor.shutdownNow();
             }
         }
-        if (shutdownExecutor) {
-            executor.shutdownNow();
+        if (leaseToDelete != null) {
+            deleteLeaseBestEffort(leaseToDelete);
         }
     }
 

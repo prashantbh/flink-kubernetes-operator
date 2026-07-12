@@ -30,8 +30,10 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -47,27 +49,23 @@ class KubernetesReplicaMembershipTest {
     KubernetesClient kubernetesClient;
 
     private ScheduledExecutorService executor;
+    private ScheduledExecutorService watchdogExecutor;
     private KubernetesReplicaMembership membership;
     private ReplicaIdentity identity;
 
     @BeforeEach
     void setup() {
         executor = Executors.newSingleThreadScheduledExecutor();
+        watchdogExecutor = Executors.newSingleThreadScheduledExecutor();
         identity = new ReplicaIdentity("flink-operator", "operators", "replica-1");
-        membership =
-                new KubernetesReplicaMembership(
-                        kubernetesClient,
-                        identity,
-                        Duration.ofMillis(1500),
-                        Clock.fixed(NOW, ZoneOffset.UTC),
-                        executor,
-                        false);
+        membership = membership(Duration.ofMillis(1500), Clock.fixed(NOW, ZoneOffset.UTC));
     }
 
     @AfterEach
     void cleanup() {
         membership.close();
         executor.shutdownNow();
+        watchdogExecutor.shutdownNow();
     }
 
     @Test
@@ -126,14 +124,7 @@ class KubernetesReplicaMembershipTest {
         var mutableClock = new MutableClock(NOW);
         var lossCount = new AtomicInteger();
         membership.close();
-        membership =
-                new KubernetesReplicaMembership(
-                        kubernetesClient,
-                        identity,
-                        Duration.ofSeconds(3),
-                        mutableClock,
-                        executor,
-                        false);
+        membership = membership(Duration.ofSeconds(3), mutableClock);
         membership.setLeaseLostListener(lossCount::incrementAndGet);
         membership.heartbeat();
 
@@ -152,14 +143,7 @@ class KubernetesReplicaMembershipTest {
         var mutableClock = new MutableClock(NOW);
         var lossCount = new AtomicInteger();
         membership.close();
-        membership =
-                new KubernetesReplicaMembership(
-                        kubernetesClient,
-                        identity,
-                        Duration.ofSeconds(3),
-                        mutableClock,
-                        executor,
-                        false);
+        membership = membership(Duration.ofSeconds(3), mutableClock);
         membership.setLeaseLostListener(lossCount::incrementAndGet);
         membership.heartbeat();
 
@@ -183,14 +167,7 @@ class KubernetesReplicaMembershipTest {
         var mutableClock = new MutableClock(NOW.plusSeconds(4));
         var lossCount = new AtomicInteger();
         membership.close();
-        membership =
-                new KubernetesReplicaMembership(
-                        kubernetesClient,
-                        identity,
-                        Duration.ofSeconds(3),
-                        mutableClock,
-                        executor,
-                        false);
+        membership = membership(Duration.ofSeconds(3), mutableClock);
         membership.setLeaseLostListener(lossCount::incrementAndGet);
         var persisted =
                 new LeaseBuilder()
@@ -216,14 +193,7 @@ class KubernetesReplicaMembershipTest {
         var mutableClock = new MutableClock(NOW.plusMillis(2900));
         var lossCount = new AtomicInteger();
         membership.close();
-        membership =
-                new KubernetesReplicaMembership(
-                        kubernetesClient,
-                        identity,
-                        Duration.ofSeconds(3),
-                        mutableClock,
-                        executor,
-                        false);
+        membership = membership(Duration.ofSeconds(3), mutableClock);
         membership.setLeaseLostListener(lossCount::incrementAndGet);
         membership.recordSuccessfulHeartbeat(persistedMembershipLease(NOW));
         membership.scheduleExpiryWatchdog();
@@ -235,18 +205,40 @@ class KubernetesReplicaMembershipTest {
     }
 
     @Test
+    void testWatchdogRunsWhileHeartbeatExecutorIsBlocked() throws InterruptedException {
+        var mutableClock = new MutableClock(NOW.plusMillis(2900));
+        var lossCount = new AtomicInteger();
+        var heartbeatBlocked = new CountDownLatch(1);
+        var releaseHeartbeat = new CountDownLatch(1);
+        membership.close();
+        membership = membership(Duration.ofSeconds(3), mutableClock);
+        membership.setLeaseLostListener(lossCount::incrementAndGet);
+        executor.execute(
+                () -> {
+                    heartbeatBlocked.countDown();
+                    try {
+                        releaseHeartbeat.await(5, TimeUnit.SECONDS);
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                    }
+                });
+        assertThat(heartbeatBlocked.await(5, TimeUnit.SECONDS)).isTrue();
+        membership.recordSuccessfulHeartbeat(persistedMembershipLease(NOW));
+        membership.scheduleExpiryWatchdog();
+
+        mutableClock.set(NOW.plusSeconds(3));
+
+        await().atMost(Duration.ofSeconds(1))
+                .untilAsserted(() -> assertThat(lossCount).hasValue(1));
+        releaseHeartbeat.countDown();
+    }
+
+    @Test
     void testExpiredPersistedHeartbeatIsDeletedAfterTerminalFencing() {
         var mutableClock = new MutableClock(NOW.plusSeconds(3));
         var lossCount = new AtomicInteger();
         membership.close();
-        membership =
-                new KubernetesReplicaMembership(
-                        kubernetesClient,
-                        identity,
-                        Duration.ofSeconds(3),
-                        mutableClock,
-                        executor,
-                        false);
+        membership = membership(Duration.ofSeconds(3), mutableClock);
         membership.setLeaseLostListener(lossCount::incrementAndGet);
         var persisted = persistedMembershipLease(NOW);
 
@@ -293,7 +285,7 @@ class KubernetesReplicaMembershipTest {
     }
 
     @Test
-    void testDiscoversOnlyUnexpiredWellFormedReplicas() {
+    void testDiscoveryIsSideEffectFreeAndMarksMalformedLiveReplicasIncompatible() {
         membership.heartbeat();
         createLease("replica-2", NOW.minusSeconds(31), 30, "READY");
         createLease("replica-3", NOW, 30, "UNKNOWN");
@@ -305,6 +297,10 @@ class KubernetesReplicaMembershipTest {
                         java.util.Map.entry(
                                 "replica-1", KubernetesReplicaMembership.ReplicaState.READY),
                         java.util.Map.entry(
+                                "replica-3", KubernetesReplicaMembership.ReplicaState.INCOMPATIBLE),
+                        java.util.Map.entry(
+                                "replica-4", KubernetesReplicaMembership.ReplicaState.INCOMPATIBLE),
+                        java.util.Map.entry(
                                 "replica-5",
                                 KubernetesReplicaMembership.ReplicaState.INCOMPATIBLE));
         assertThat(
@@ -313,7 +309,30 @@ class KubernetesReplicaMembershipTest {
                                 .inNamespace(identity.getNamespace())
                                 .withName("member-replica-2")
                                 .get())
+                .isNotNull();
+    }
+
+    @Test
+    void testExplicitReaperDeletesOnlyExpiredLeases() {
+        createLease("replica-2", NOW.minusSeconds(31), 30, "READY");
+        createLease("replica-3", NOW, 30, "UNKNOWN");
+
+        membership.reapExpiredReplicaLeases();
+
+        assertThat(
+                        kubernetesClient
+                                .leases()
+                                .inNamespace(identity.getNamespace())
+                                .withName("member-replica-2")
+                                .get())
                 .isNull();
+        assertThat(
+                        kubernetesClient
+                                .leases()
+                                .inNamespace(identity.getNamespace())
+                                .withName("member-replica-3")
+                                .get())
+                .isNotNull();
     }
 
     @Test
@@ -423,6 +442,17 @@ class KubernetesReplicaMembershipTest {
                                 .endSpec()
                                 .build())
                 .create();
+    }
+
+    private KubernetesReplicaMembership membership(Duration leaseDuration, Clock clock) {
+        return new KubernetesReplicaMembership(
+                kubernetesClient,
+                identity,
+                leaseDuration,
+                clock,
+                executor,
+                watchdogExecutor,
+                false);
     }
 
     private static class MutableClock extends Clock {

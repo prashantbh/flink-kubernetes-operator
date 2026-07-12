@@ -316,6 +316,91 @@ class ShardCoordinatorTest {
     }
 
     @Test
+    void testMalformedLiveReplicaDefersTransfer() {
+        membership.heartbeat();
+        store.create(
+                new ShardAssignment(
+                        1,
+                        4,
+                        java.util.Map.of(
+                                0, "replica-1", 1, "replica-2", 2, "replica-1", 3, "replica-2")));
+        kubernetesClient
+                .leases()
+                .inNamespace(identity.getNamespace())
+                .resource(
+                        new io.fabric8.kubernetes.api.model.coordination.v1.LeaseBuilder()
+                                .withNewMetadata()
+                                .withName("member-replica-2")
+                                .withNamespace(identity.getNamespace())
+                                .addToLabels(
+                                        KubernetesReplicaMembership.LABEL_OPERATOR_NAME,
+                                        identity.getOperatorName())
+                                .addToLabels(
+                                        KubernetesReplicaMembership.LABEL_COMPONENT,
+                                        KubernetesReplicaMembership.LABEL_COMPONENT_VALUE)
+                                .addToAnnotations(
+                                        KubernetesReplicaMembership.ANNOTATION_STATE, "UNKNOWN")
+                                .endMetadata()
+                                .withNewSpec()
+                                .withHolderIdentity("replica-2")
+                                .withRenewTime(
+                                        ZonedDateTime.ofInstant(
+                                                Instant.parse("2026-07-10T12:00:00Z"),
+                                                ZoneOffset.UTC))
+                                .withLeaseDurationSeconds(30)
+                                .endSpec()
+                                .build())
+                .create();
+
+        coordinator.reconcileAssignment();
+
+        assertThat(store.get().orElseThrow().getTransferPlan()).isEmpty();
+        assertThat(store.get().orElseThrow().getAssignment().getGeneration()).isEqualTo(1);
+    }
+
+    @Test
+    void testCoordinatorReapsExpiredMembershipLeases() {
+        membership.heartbeat();
+        kubernetesClient
+                .leases()
+                .inNamespace(identity.getNamespace())
+                .resource(
+                        new io.fabric8.kubernetes.api.model.coordination.v1.LeaseBuilder()
+                                .withNewMetadata()
+                                .withName("member-replica-2")
+                                .withNamespace(identity.getNamespace())
+                                .addToLabels(
+                                        KubernetesReplicaMembership.LABEL_OPERATOR_NAME,
+                                        identity.getOperatorName())
+                                .addToLabels(
+                                        KubernetesReplicaMembership.LABEL_COMPONENT,
+                                        KubernetesReplicaMembership.LABEL_COMPONENT_VALUE)
+                                .addToAnnotations(
+                                        KubernetesReplicaMembership.ANNOTATION_STATE, "READY")
+                                .endMetadata()
+                                .withNewSpec()
+                                .withHolderIdentity("replica-2")
+                                .withRenewTime(
+                                        ZonedDateTime.ofInstant(
+                                                Instant.parse("2026-07-10T11:59:00Z"),
+                                                ZoneOffset.UTC))
+                                .withLeaseDurationSeconds(30)
+                                .endSpec()
+                                .build())
+                .create();
+
+        coordinator.reconcileAssignment();
+
+        assertThat(
+                        kubernetesClient
+                                .leases()
+                                .inNamespace(identity.getNamespace())
+                                .withName("member-replica-2")
+                                .get())
+                .isNull();
+    }
+
+    @Test
     void testDefersLogicalShardCountChange() {
         membership.heartbeat();
         store.create(
