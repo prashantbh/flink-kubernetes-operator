@@ -24,9 +24,13 @@ import org.apache.flink.kubernetes.operator.sharding.ReconciliationMutationGuard
 import org.apache.flink.kubernetes.operator.sharding.StaleShardOwnershipException;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 
 import java.lang.reflect.Proxy;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -56,6 +60,7 @@ class FlinkServiceMutationFencingTest {
         var service = FlinkServiceMutationFencing.wrap(delegate);
         var configuration = new Configuration();
 
+        assertThat(service).isInstanceOf(FlinkServiceMutationFencing.class);
         try (var ignored = ReconciliationMutationGuard.activate(new InvalidGuard())) {
             assertThat(service.isHaMetadataAvailable(configuration)).isTrue();
             assertThatThrownBy(() -> service.submitSessionCluster(configuration))
@@ -90,6 +95,71 @@ class FlinkServiceMutationFencingTest {
         }
 
         assertThat(mutationCalls).hasValue(1);
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("mutatingCalls")
+    void testEveryMutationIsFenced(String name, MutationCall mutationCall) {
+        var delegateCalls = new AtomicInteger();
+        var delegate =
+                (FlinkService)
+                        Proxy.newProxyInstance(
+                                FlinkService.class.getClassLoader(),
+                                new Class<?>[] {FlinkService.class},
+                                (proxy, method, args) -> {
+                                    delegateCalls.incrementAndGet();
+                                    return null;
+                                });
+        var service = FlinkServiceMutationFencing.wrap(delegate);
+
+        try (var ignored = ReconciliationMutationGuard.activate(new InvalidGuard())) {
+            assertThatThrownBy(() -> mutationCall.invoke(service))
+                    .isInstanceOf(StaleShardOwnershipException.class);
+        }
+
+        assertThat(delegateCalls).hasValue(0);
+    }
+
+    private static Stream<Arguments> mutatingCalls() {
+        return Stream.of(
+                Arguments.of(
+                        "submitApplicationCluster",
+                        (MutationCall)
+                                service -> service.submitApplicationCluster(null, null, false)),
+                Arguments.of(
+                        "submitSessionCluster",
+                        (MutationCall) service -> service.submitSessionCluster(null)),
+                Arguments.of(
+                        "submitJobToSessionCluster",
+                        (MutationCall)
+                                service ->
+                                        service.submitJobToSessionCluster(
+                                                null, null, null, null, null)),
+                Arguments.of(
+                        "cancelJob", (MutationCall) service -> service.cancelJob(null, null, null)),
+                Arguments.of(
+                        "deleteClusterDeployment",
+                        (MutationCall)
+                                service ->
+                                        service.deleteClusterDeployment(null, null, null, false)),
+                Arguments.of(
+                        "cancelSessionJob",
+                        (MutationCall) service -> service.cancelSessionJob(null, null, null)),
+                Arguments.of(
+                        "triggerSavepoint",
+                        (MutationCall) service -> service.triggerSavepoint(null, null, null, null)),
+                Arguments.of(
+                        "triggerCheckpoint",
+                        (MutationCall) service -> service.triggerCheckpoint(null, null, null)),
+                Arguments.of(
+                        "disposeSavepoint",
+                        (MutationCall) service -> service.disposeSavepoint(null, null)),
+                Arguments.of("scale", (MutationCall) service -> service.scale(null, null)));
+    }
+
+    @FunctionalInterface
+    private interface MutationCall {
+        void invoke(FlinkService service) throws Exception;
     }
 
     private static class InvalidGuard implements ReconciliationGuard {
