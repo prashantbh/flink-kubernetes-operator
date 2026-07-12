@@ -42,7 +42,7 @@ public class KubernetesClientUtils {
 
     public static KubernetesClient getKubernetesClient(
             FlinkOperatorConfiguration operatorConfig, MetricGroup metricGroup) {
-        return getKubernetesClient(operatorConfig, metricGroup, null, false);
+        return getKubernetesClient(operatorConfig, metricGroup, null, null);
     }
 
     @VisibleForTesting
@@ -50,18 +50,18 @@ public class KubernetesClientUtils {
             FlinkOperatorConfiguration operatorConfig,
             MetricGroup metricGroup,
             Config kubernetesClientConfig) {
-        return getKubernetesClient(operatorConfig, metricGroup, kubernetesClientConfig, false);
+        return getKubernetesClient(operatorConfig, metricGroup, kubernetesClientConfig, null);
     }
 
     public static KubernetesClient getKubernetesClient(
             FlinkOperatorConfiguration operatorConfig,
             MetricGroup metricGroup,
             Config kubernetesClientConfig,
-            boolean mutationFencingEnabled) {
+            KubernetesMutationFencing mutationFencing) {
 
         var clientBuilder = new KubernetesClientBuilder().withConfig(kubernetesClientConfig);
 
-        if (operatorConfig.isKubernetesClientMetricsEnabled() || mutationFencingEnabled) {
+        if (operatorConfig.isKubernetesClientMetricsEnabled() || mutationFencing != null) {
             clientBuilder.withHttpClientBuilderConsumer(
                     httpClientBuilder -> {
                         if (operatorConfig.isKubernetesClientMetricsEnabled()) {
@@ -69,8 +69,7 @@ public class KubernetesClientUtils {
                                     METRICS_INTERCEPTOR_NAME,
                                     new KubernetesClientMetrics(metricGroup, operatorConfig));
                         }
-                        if (mutationFencingEnabled) {
-                            var mutationFencing = new KubernetesMutationFencing();
+                        if (mutationFencing != null) {
                             if (!(httpClientBuilder instanceof StandardHttpClientBuilder)) {
                                 throw new IllegalStateException(
                                         "Mutation fencing requires Fabric8's standard HTTP client builder.");

@@ -33,26 +33,29 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /** Revalidates shard ownership immediately before Kubernetes mutations are sent. */
-public class KubernetesMutationFencing implements Interceptor {
+public class KubernetesMutationFencing implements Interceptor, AutoCloseable {
 
     private static final Set<String> MUTATING_METHODS = Set.of("POST", "PUT", "PATCH", "DELETE");
     private static final Duration ACTIVE_GUARD_RETENTION = Duration.ofMinutes(30);
     private static final Duration TOMBSTONE_RETENTION = Duration.ofMinutes(30);
     private static final int MAX_REQUEST_BINDINGS = 10_000;
     private static final int MAX_REQUEST_IDS_PER_BINDING = 64;
-    private static final ScheduledThreadPoolExecutor CLEANUP_EXECUTOR = createCleanupExecutor();
     static final String GUARD_HEADER = "X-Flink-Operator-Reconciliation-Guard";
 
     private final ConcurrentMap<String, RequestBinding> requestBindings = new ConcurrentHashMap<>();
     private final ConcurrentMap<UUID, RequestBinding> requestIdBindings = new ConcurrentHashMap<>();
     private final Semaphore requestBindingCapacity;
     private final int maxRequestIdsPerBinding;
+    private final ScheduledThreadPoolExecutor cleanupExecutor;
+    private final AtomicBoolean closed = new AtomicBoolean();
 
     public KubernetesMutationFencing() {
         this(MAX_REQUEST_BINDINGS, MAX_REQUEST_IDS_PER_BINDING);
@@ -68,11 +71,13 @@ public class KubernetesMutationFencing implements Interceptor {
         }
         requestBindingCapacity = new Semaphore(maxRequestBindings);
         this.maxRequestIdsPerBinding = maxRequestIdsPerBinding;
+        cleanupExecutor = createCleanupExecutor();
     }
 
     @Override
     public void before(BasicBuilder builder, HttpRequest request, RequestTags tags) {
         if (MUTATING_METHODS.contains(request.method().toUpperCase(java.util.Locale.ROOT))) {
+            ensureOpen();
             String token = request.header(GUARD_HEADER);
             UUID requestId = request.id();
             RequestBinding binding =
@@ -138,6 +143,7 @@ public class KubernetesMutationFencing implements Interceptor {
         if (!MUTATING_METHODS.contains(request.method().toUpperCase(java.util.Locale.ROOT))) {
             return;
         }
+        ensureOpen();
         RequestBinding binding = boundBinding(request);
         if (binding != null) {
             binding.getGuard().validate();
@@ -174,17 +180,26 @@ public class KubernetesMutationFencing implements Interceptor {
     }
 
     private void scheduleCleanup(RequestBinding binding) {
-        ScheduledFuture<?> releaseTask =
-                CLEANUP_EXECUTOR.schedule(
-                        () -> releaseGuardReferences(binding),
-                        ACTIVE_GUARD_RETENTION.toMillis(),
-                        TimeUnit.MILLISECONDS);
-        ScheduledFuture<?> removalTask =
-                CLEANUP_EXECUTOR.schedule(
-                        () -> removeBinding(binding),
-                        ACTIVE_GUARD_RETENTION.plus(TOMBSTONE_RETENTION).toMillis(),
-                        TimeUnit.MILLISECONDS);
-        binding.setCleanupTasks(releaseTask, removalTask);
+        try {
+            ScheduledFuture<?> releaseTask =
+                    cleanupExecutor.schedule(
+                            () -> releaseGuardReferences(binding),
+                            ACTIVE_GUARD_RETENTION.toMillis(),
+                            TimeUnit.MILLISECONDS);
+            ScheduledFuture<?> removalTask =
+                    cleanupExecutor.schedule(
+                            () -> removeBinding(binding),
+                            ACTIVE_GUARD_RETENTION.plus(TOMBSTONE_RETENTION).toMillis(),
+                            TimeUnit.MILLISECONDS);
+            binding.setCleanupTasks(releaseTask, removalTask);
+        } catch (RejectedExecutionException cleanupRejected) {
+            removeBinding(binding);
+            var fencingClosed =
+                    new StaleShardOwnershipException(
+                            "Kubernetes mutation fencing has already been closed.");
+            fencingClosed.initCause(cleanupRejected);
+            throw fencingClosed;
+        }
     }
 
     private static ScheduledThreadPoolExecutor createCleanupExecutor() {
@@ -203,6 +218,7 @@ public class KubernetesMutationFencing implements Interceptor {
     }
 
     private RequestBinding admitBinding(ReconciliationGuard guard) {
+        ensureOpen();
         if (!requestBindingCapacity.tryAcquire()) {
             throw new StaleShardOwnershipException(
                     "Kubernetes mutation fencing capacity is exhausted.");
@@ -210,8 +226,19 @@ public class KubernetesMutationFencing implements Interceptor {
         while (true) {
             RequestBinding binding = new RequestBinding(UUID.randomUUID().toString(), guard);
             if (requestBindings.putIfAbsent(binding.getToken(), binding) == null) {
+                if (closed.get()) {
+                    removeBinding(binding);
+                    ensureOpen();
+                }
                 return binding;
             }
+        }
+    }
+
+    private void ensureOpen() {
+        if (closed.get()) {
+            throw new StaleShardOwnershipException(
+                    "Kubernetes mutation fencing has already been closed.");
         }
     }
 
@@ -247,7 +274,20 @@ public class KubernetesMutationFencing implements Interceptor {
     }
 
     int pendingCleanupTaskCount() {
-        return CLEANUP_EXECUTOR.getQueue().size();
+        return cleanupExecutor.getQueue().size();
+    }
+
+    boolean isCleanupExecutorShutdown() {
+        return cleanupExecutor.isShutdown();
+    }
+
+    @Override
+    public void close() {
+        if (!closed.compareAndSet(false, true)) {
+            return;
+        }
+        requestBindings.values().forEach(this::removeBinding);
+        cleanupExecutor.shutdownNow();
     }
 
     private class RequestBinding {

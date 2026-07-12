@@ -50,6 +50,7 @@ import org.apache.flink.kubernetes.operator.reconciler.sessionjob.SessionJobReco
 import org.apache.flink.kubernetes.operator.reconciler.snapshot.StateSnapshotReconciler;
 import org.apache.flink.kubernetes.operator.resources.ClusterResourceManager;
 import org.apache.flink.kubernetes.operator.service.FlinkResourceContextFactory;
+import org.apache.flink.kubernetes.operator.sharding.KubernetesMutationFencing;
 import org.apache.flink.kubernetes.operator.sharding.PrimaryResourceEnqueuer;
 import org.apache.flink.kubernetes.operator.sharding.ReconciliationShardingConfiguration;
 import org.apache.flink.kubernetes.operator.sharding.ReconciliationShardingRuntime;
@@ -99,6 +100,7 @@ public class FlinkOperator {
     private final ReconciliationShardingConfiguration shardingConfiguration;
     private final ResourceOwnership resourceOwnership;
     @Nullable private final ReconciliationShardingRuntime shardingRuntime;
+    @Nullable private final KubernetesMutationFencing mutationFencing;
 
     public FlinkOperator(@Nullable Configuration conf) {
         this(conf, null, null, false);
@@ -132,16 +134,28 @@ public class FlinkOperator {
         baseConfig = configManager.getDefaultConfig();
         shardingConfiguration = ReconciliationShardingConfiguration.fromConfiguration(baseConfig);
         this.metricGroup = OperatorMetricUtils.initOperatorMetrics(baseConfig);
+        KubernetesMutationFencing configuredMutationFencing = null;
         if (client == null) {
-            this.client =
-                    KubernetesClientUtils.getKubernetesClient(
-                            configManager.getOperatorConfiguration(),
-                            this.metricGroup,
-                            null,
-                            shardingConfiguration.isEnabled());
+            if (shardingConfiguration.isEnabled()) {
+                configuredMutationFencing = new KubernetesMutationFencing();
+            }
+            try {
+                this.client =
+                        KubernetesClientUtils.getKubernetesClient(
+                                configManager.getOperatorConfiguration(),
+                                this.metricGroup,
+                                null,
+                                configuredMutationFencing);
+            } catch (RuntimeException clientCreationFailure) {
+                if (configuredMutationFencing != null) {
+                    configuredMutationFencing.close();
+                }
+                throw clientCreationFailure;
+            }
         } else {
             this.client = client;
         }
+        this.mutationFencing = configuredMutationFencing;
         if (shardingConfiguration.isEnabled()) {
             if (useResourceOwnershipOverride) {
                 this.shardingRuntime = null;
@@ -372,6 +386,14 @@ public class FlinkOperator {
                 } catch (RuntimeException stopFailure) {
                     startupFailure.addSuppressed(stopFailure);
                 }
+                try {
+                    shardingRuntime.close();
+                } catch (RuntimeException shardingStopFailure) {
+                    startupFailure.addSuppressed(shardingStopFailure);
+                }
+                if (mutationFencing != null) {
+                    mutationFencing.close();
+                }
                 throw startupFailure;
             }
         }
@@ -413,6 +435,9 @@ public class FlinkOperator {
                         stopFailure.addSuppressed(shardingStopFailure);
                     }
                 }
+            }
+            if (mutationFencing != null) {
+                mutationFencing.close();
             }
         }
         if (stopFailure != null) {

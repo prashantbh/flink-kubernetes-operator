@@ -25,10 +25,12 @@ import io.fabric8.kubernetes.client.http.HttpRequest;
 import io.fabric8.kubernetes.client.http.HttpResponse;
 import io.fabric8.kubernetes.client.http.Interceptor;
 import io.fabric8.kubernetes.client.jdkhttp.JdkHttpClientFactory;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.Proxy;
 import java.net.InetSocketAddress;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -41,6 +43,13 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Tests for reconciliation-scoped mutation fencing. */
 class ReconciliationMutationGuardTest {
+
+    private final List<KubernetesMutationFencing> mutationFencings = new ArrayList<>();
+
+    @AfterEach
+    void closeMutationFencings() {
+        mutationFencings.forEach(KubernetesMutationFencing::close);
+    }
 
     @Test
     void testInvalidGenerationRejectsMutation() {
@@ -57,7 +66,7 @@ class ReconciliationMutationGuardTest {
 
     @Test
     void testKubernetesInterceptorOnlyFencesMutations() {
-        var interceptor = new KubernetesMutationFencing();
+        var interceptor = mutationFencing();
         var delegate = new TestingGuard();
         var method = new AtomicReference<>("GET");
         var request =
@@ -82,7 +91,7 @@ class ReconciliationMutationGuardTest {
 
     @Test
     void testKubernetesRetryRetainsAndRevalidatesOriginalGuard() {
-        var interceptor = new KubernetesMutationFencing();
+        var interceptor = mutationFencing();
         var delegate = new TestingGuard();
         var requestId = UUID.randomUUID();
         var builder =
@@ -105,7 +114,7 @@ class ReconciliationMutationGuardTest {
 
     @Test
     void testInterceptorDrivenRetryRevalidatesBoundGuard() {
-        var interceptor = new KubernetesMutationFencing();
+        var interceptor = mutationFencing();
         var delegate = new TestingGuard();
         var requestId = UUID.randomUUID();
         var request = request("PATCH", null, requestId);
@@ -134,7 +143,7 @@ class ReconciliationMutationGuardTest {
 
     @Test
     void testDirectInterceptorRetryRevalidatesBoundGuard() {
-        var interceptor = new KubernetesMutationFencing();
+        var interceptor = mutationFencing();
         var delegate = new TestingGuard();
         var requestId = UUID.randomUUID();
         var request = request("PATCH", null, requestId);
@@ -177,7 +186,7 @@ class ReconciliationMutationGuardTest {
 
     @Test
     void testCleanupRetainsFailClosedRequestTombstone() {
-        var interceptor = new KubernetesMutationFencing();
+        var interceptor = mutationFencing();
         var delegate = new TestingGuard();
         var requestId = UUID.randomUUID();
         var builder =
@@ -202,9 +211,8 @@ class ReconciliationMutationGuardTest {
 
     @Test
     void testSuccessfulCompletionRemovesOriginalRequestBinding() {
-        var interceptor = new KubernetesMutationFencing();
+        var interceptor = mutationFencing();
         var delegate = new TestingGuard();
-        int cleanupTasksBefore = interceptor.pendingCleanupTaskCount();
         var originalRequestId = UUID.randomUUID();
         var effectiveRequestId = UUID.randomUUID();
         var guardToken = new AtomicReference<String>();
@@ -225,7 +233,7 @@ class ReconciliationMutationGuardTest {
             interceptor.before(builder, request("PATCH", null, originalRequestId), null);
         }
         assertThat(interceptor.hasRequestBinding(originalRequestId)).isTrue();
-        assertThat(interceptor.pendingCleanupTaskCount()).isEqualTo(cleanupTasksBefore + 2);
+        assertThat(interceptor.pendingCleanupTaskCount()).isEqualTo(2);
         var response =
                 (HttpResponse<?>)
                         Proxy.newProxyInstance(
@@ -237,12 +245,12 @@ class ReconciliationMutationGuardTest {
         interceptor.after(request("PATCH", guardToken.get(), effectiveRequestId), response, null);
 
         assertThat(interceptor.hasRequestBinding(originalRequestId)).isFalse();
-        assertThat(interceptor.pendingCleanupTaskCount()).isEqualTo(cleanupTasksBefore);
+        assertThat(interceptor.pendingCleanupTaskCount()).isZero();
     }
 
     @Test
     void testRequestBindingCapacityFailsClosedAndRecoversAfterCompletion() {
-        var interceptor = new KubernetesMutationFencing(1);
+        var interceptor = mutationFencing(1, 64);
         var guard = new TestingGuard();
         var firstRequest = request("PATCH", null, UUID.randomUUID());
         var secondRequest = request("PATCH", null, UUID.randomUUID());
@@ -276,7 +284,7 @@ class ReconciliationMutationGuardTest {
 
     @Test
     void testRetryRequestIdCapacityFailsClosed() {
-        var interceptor = new KubernetesMutationFencing(1, 1);
+        var interceptor = mutationFencing(1, 1);
         var guard = new TestingGuard();
         var guardToken = new AtomicReference<String>();
         var builder =
@@ -311,7 +319,7 @@ class ReconciliationMutationGuardTest {
     void testStandardHttpClientDirectRetryIsFenced() throws Exception {
         var requestCount = new AtomicInteger();
         var server = testServer(requestCount, false);
-        var interceptor = new KubernetesMutationFencing();
+        var interceptor = mutationFencing();
         var guard = new TestingGuard();
         Interceptor directRetry =
                 new Interceptor() {
@@ -344,7 +352,7 @@ class ReconciliationMutationGuardTest {
     void testStandardHttpClientSuccessfulRetryCleansOriginalBinding() throws Exception {
         var requestCount = new AtomicInteger();
         var server = testServer(requestCount, true);
-        var interceptor = new KubernetesMutationFencing();
+        var interceptor = mutationFencing();
         var guard = new TestingGuard();
         Interceptor directRetry =
                 new Interceptor() {
@@ -369,6 +377,51 @@ class ReconciliationMutationGuardTest {
         } finally {
             server.stop(0);
         }
+    }
+
+    @Test
+    void testCloseRejectsMutationsAndReleasesCleanupState() {
+        var interceptor = mutationFencing();
+        var guard = new TestingGuard();
+        var requestId = UUID.randomUUID();
+        var builder =
+                (BasicBuilder)
+                        Proxy.newProxyInstance(
+                                BasicBuilder.class.getClassLoader(),
+                                new Class<?>[] {BasicBuilder.class},
+                                (proxy, method, args) -> proxy);
+        try (var ignored = ReconciliationMutationGuard.activate(guard)) {
+            interceptor.before(builder, request("PATCH", null, requestId), null);
+        }
+        assertThat(interceptor.pendingCleanupTaskCount()).isEqualTo(2);
+
+        interceptor.close();
+
+        assertThat(interceptor.hasRequestBinding(requestId)).isFalse();
+        assertThat(interceptor.pendingCleanupTaskCount()).isZero();
+        assertThat(interceptor.isCleanupExecutorShutdown()).isTrue();
+        try (var ignored = ReconciliationMutationGuard.activate(guard)) {
+            assertThatThrownBy(
+                            () ->
+                                    interceptor.before(
+                                            builder,
+                                            request("PATCH", null, UUID.randomUUID()),
+                                            null))
+                    .isInstanceOf(StaleShardOwnershipException.class)
+                    .hasMessageContaining("closed");
+        }
+    }
+
+    private KubernetesMutationFencing mutationFencing() {
+        return mutationFencing(10_000, 64);
+    }
+
+    private KubernetesMutationFencing mutationFencing(
+            int maxRequestBindings, int maxRequestIdsPerBinding) {
+        var mutationFencing =
+                new KubernetesMutationFencing(maxRequestBindings, maxRequestIdsPerBinding);
+        mutationFencings.add(mutationFencing);
+        return mutationFencing;
     }
 
     private static HttpServer testServer(AtomicInteger requestCount, boolean retrySucceeds)
