@@ -31,6 +31,7 @@ import org.slf4j.LoggerFactory;
 import java.time.Duration;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.CompletableFuture;
@@ -38,7 +39,9 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
 import java.util.function.LongSupplier;
+import java.util.function.Supplier;
 
 /** Elects a lightweight coordinator that maintains logical shard assignments. */
 public class ShardCoordinator implements AutoCloseable {
@@ -54,15 +57,16 @@ public class ShardCoordinator implements AutoCloseable {
     private final ScheduledExecutorService executor;
     private final boolean shutdownExecutor;
     private final LongSupplier nanoTime;
-    private final Object coordinationLock = new Object();
+    private final Object assignmentMutationLock = new Object();
     private final Map<String, Long> missingSourceSinceNanos = new HashMap<>();
 
     private volatile boolean leading;
+    private volatile long leadershipEpoch;
     private LeaderElector leaderElector;
     private CompletableFuture<?> electionFuture;
     private ScheduledFuture<?> rebalanceFuture;
     private boolean started;
-    private boolean closed;
+    private volatile boolean closed;
 
     public ShardCoordinator(
             KubernetesClient client,
@@ -144,21 +148,23 @@ public class ShardCoordinator implements AutoCloseable {
                 (ignored, error) -> onElectionComplete(currentElection, error));
     }
 
-    private synchronized void onElectionComplete(
-            CompletableFuture<?> completedElection, Throwable error) {
-        if (electionFuture != completedElection) {
-            return;
+    private void onElectionComplete(CompletableFuture<?> completedElection, Throwable error) {
+        synchronized (this) {
+            if (electionFuture != completedElection) {
+                return;
+            }
+            leaderElector = null;
+            electionFuture = null;
         }
-        leaderElector = null;
-        electionFuture = null;
         onStopLeading();
-        if (closed) {
-            return;
-        }
         if (error != null) {
             LOG.warn("Reconciliation shard coordinator election stopped unexpectedly.", error);
         }
-        startLeaderElection();
+        synchronized (this) {
+            if (!closed && electionFuture == null) {
+                startLeaderElection();
+            }
+        }
     }
 
     LeaderElectionConfig createLeaderElectionConfig() {
@@ -189,33 +195,42 @@ public class ShardCoordinator implements AutoCloseable {
                 identity.coordinatorLeaseName());
     }
 
-    synchronized void onStartLeading() {
-        if (closed || leading) {
-            return;
+    void onStartLeading() {
+        synchronized (assignmentMutationLock) {
+            synchronized (this) {
+                if (closed || leading) {
+                    return;
+                }
+                leading = true;
+                long currentLeadershipEpoch = ++leadershipEpoch;
+                rebalanceFuture =
+                        executor.scheduleWithFixedDelay(
+                                () -> reconcileAssignmentSafely(currentLeadershipEpoch),
+                                0,
+                                configuration.getRebalanceInterval().toMillis(),
+                                TimeUnit.MILLISECONDS);
+            }
         }
-        leading = true;
-        rebalanceFuture =
-                executor.scheduleWithFixedDelay(
-                        this::reconcileAssignmentSafely,
-                        0,
-                        configuration.getRebalanceInterval().toMillis(),
-                        TimeUnit.MILLISECONDS);
     }
 
     void onStopLeading() {
-        synchronized (this) {
-            leading = false;
-            if (rebalanceFuture != null) {
-                rebalanceFuture.cancel(false);
-                rebalanceFuture = null;
+        synchronized (assignmentMutationLock) {
+            synchronized (this) {
+                leading = false;
+                leadershipEpoch++;
+                if (rebalanceFuture != null) {
+                    rebalanceFuture.cancel(false);
+                    rebalanceFuture = null;
+                }
             }
-        }
-        synchronized (coordinationLock) {
-            // Fence leadership loss against an in-progress assignment update.
         }
     }
 
     void reconcileAssignment() {
+        reconcileAssignment(() -> true);
+    }
+
+    private void reconcileAssignment(BooleanSupplier leadershipCurrent) {
         Map<String, KubernetesReplicaMembership.ReplicaStatus> activeReplicas =
                 membership.getActiveReplicaStatuses();
         Set<String> readyReplicas = new TreeSet<>();
@@ -230,9 +245,18 @@ public class ShardCoordinator implements AutoCloseable {
             return;
         }
 
+        if (!leadershipCurrent.getAsBoolean()) {
+            return;
+        }
         var current = assignmentStore.get();
         if (current.isEmpty()) {
-            if (assignmentStore.resumePendingInitialization().isPresent()) {
+            Optional<Optional<KubernetesShardAssignmentStore.StoredAssignment>> resumed =
+                    executeMutationIfCurrent(
+                            leadershipCurrent, assignmentStore::resumePendingInitialization);
+            if (resumed.isEmpty()) {
+                return;
+            }
+            if (resumed.orElseThrow().isPresent()) {
                 LOG.info("Resumed interrupted shard assignment initialization.");
                 return;
             }
@@ -242,15 +266,23 @@ public class ShardCoordinator implements AutoCloseable {
                         "Shard assignment disappeared after initialization; refusing to recreate it from a fenced replica.");
                 return;
             }
-            assignmentStore.create(
-                    assignmentPlanner.initialAssignment(
-                            1, configuration.getLogicalShardCount(), readyReplicas));
+            if (!leadershipCurrent.getAsBoolean()) {
+                return;
+            }
+            executeMutationIfCurrent(
+                    leadershipCurrent,
+                    () ->
+                            assignmentStore.create(
+                                    assignmentPlanner.initialAssignment(
+                                            1,
+                                            configuration.getLogicalShardCount(),
+                                            readyReplicas)));
             return;
         }
 
         ShardAssignment currentAssignment = current.get().getAssignment();
         if (current.get().getTransferPlan().isPresent()) {
-            reconcileTransfer(current.get(), activeReplicas);
+            reconcileTransfer(current.get(), activeReplicas, leadershipCurrent);
             return;
         }
         missingSourceSinceNanos.clear();
@@ -275,17 +307,23 @@ public class ShardCoordinator implements AutoCloseable {
         ShardAssignment nextAssignment =
                 assignmentPlanner.rebalance(
                         currentAssignment, currentAssignment.getGeneration() + 1, readyReplicas);
-        if (!nextAssignment.getShardOwners().equals(currentAssignment.getShardOwners())) {
-            assignmentStore.beginTransfer(
-                    current.get(),
-                    new ShardTransferPlan(
-                            nextAssignment.getGeneration(), nextAssignment.getShardOwners()));
+        if (!nextAssignment.getShardOwners().equals(currentAssignment.getShardOwners())
+                && leadershipCurrent.getAsBoolean()) {
+            executeMutationIfCurrent(
+                    leadershipCurrent,
+                    () ->
+                            assignmentStore.beginTransfer(
+                                    current.get(),
+                                    new ShardTransferPlan(
+                                            nextAssignment.getGeneration(),
+                                            nextAssignment.getShardOwners())));
         }
     }
 
     private void reconcileTransfer(
             KubernetesShardAssignmentStore.StoredAssignment current,
-            Map<String, KubernetesReplicaMembership.ReplicaStatus> activeReplicas) {
+            Map<String, KubernetesReplicaMembership.ReplicaStatus> activeReplicas,
+            BooleanSupplier leadershipCurrent) {
         ShardAssignment assignment = current.getAssignment();
         ShardTransferPlan transferPlan = current.getTransferPlan().orElseThrow();
         Set<Integer> changedShards = transferPlan.changedShards(assignment);
@@ -304,12 +342,17 @@ public class ShardCoordinator implements AutoCloseable {
                                 });
         if (targetUnavailable) {
             missingSourceSinceNanos.clear();
-            assignmentStore.resolveTransfer(
-                    current,
-                    new ShardAssignment(
-                            transferPlan.getGeneration(),
-                            assignment.getLogicalShardCount(),
-                            assignment.getShardOwners()));
+            if (leadershipCurrent.getAsBoolean()) {
+                executeMutationIfCurrent(
+                        leadershipCurrent,
+                        () ->
+                                assignmentStore.resolveTransfer(
+                                        current,
+                                        new ShardAssignment(
+                                                transferPlan.getGeneration(),
+                                                assignment.getLogicalShardCount(),
+                                                assignment.getShardOwners())));
+            }
             return;
         }
 
@@ -329,7 +372,13 @@ public class ShardCoordinator implements AutoCloseable {
                                 });
         if (allSourcesDrained) {
             missingSourceSinceNanos.clear();
-            assignmentStore.resolveTransfer(current, transferPlan.targetAssignment(assignment));
+            if (leadershipCurrent.getAsBoolean()) {
+                executeMutationIfCurrent(
+                        leadershipCurrent,
+                        () ->
+                                assignmentStore.resolveTransfer(
+                                        current, transferPlan.targetAssignment(assignment)));
+            }
         }
     }
 
@@ -342,16 +391,32 @@ public class ShardCoordinator implements AutoCloseable {
         return client.pods().inNamespace(identity.getNamespace()).withName(source).get() == null;
     }
 
-    private void reconcileAssignmentSafely() {
-        synchronized (coordinationLock) {
-            if (!leading) {
-                return;
-            }
-            try {
-                reconcileAssignment();
-            } catch (Exception e) {
+    private void reconcileAssignmentSafely(long expectedLeadershipEpoch) {
+        if (!isLeadershipCurrent(expectedLeadershipEpoch)) {
+            return;
+        }
+        try {
+            reconcileAssignment(() -> isLeadershipCurrent(expectedLeadershipEpoch));
+        } catch (Exception e) {
+            if (isLeadershipCurrent(expectedLeadershipEpoch)) {
                 LOG.warn("Failed to update reconciliation shard assignment.", e);
+            } else {
+                LOG.debug("Ignoring coordinator reconciliation failure after leadership loss.", e);
             }
+        }
+    }
+
+    private boolean isLeadershipCurrent(long expectedLeadershipEpoch) {
+        return !closed && leading && leadershipEpoch == expectedLeadershipEpoch;
+    }
+
+    private <T> Optional<T> executeMutationIfCurrent(
+            BooleanSupplier leadershipCurrent, Supplier<T> mutation) {
+        synchronized (assignmentMutationLock) {
+            if (!leadershipCurrent.getAsBoolean()) {
+                return Optional.empty();
+            }
+            return Optional.of(mutation.get());
         }
     }
 

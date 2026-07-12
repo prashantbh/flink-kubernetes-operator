@@ -31,8 +31,11 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
+import java.util.Optional;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -498,6 +501,71 @@ class ShardCoordinatorTest {
         assertThat(coordinator.isLeading()).isFalse();
     }
 
+    @Test
+    void testLeadershipEpochPreventsStaleCycleFromCreatingAssignment() throws Exception {
+        membership.heartbeat();
+        var blockingStore = new BlockingAssignmentStore(kubernetesClient, identity);
+        coordinator.close();
+        coordinator =
+                new ShardCoordinator(
+                        kubernetesClient,
+                        identity,
+                        configuration(4, Duration.ofSeconds(10)),
+                        membership,
+                        blockingStore,
+                        new ShardAssignmentPlanner(),
+                        coordinatorExecutor,
+                        false,
+                        coordinatorNanos::get);
+
+        coordinator.onStartLeading();
+        assertThat(blockingStore.getStarted.await(5, TimeUnit.SECONDS)).isTrue();
+
+        coordinator.onStopLeading();
+        blockingStore.allowGet.countDown();
+
+        assertThat(blockingStore.getCompleted.await(5, TimeUnit.SECONDS)).isTrue();
+        assertThat(
+                        kubernetesClient
+                                .configMaps()
+                                .inNamespace(identity.getNamespace())
+                                .withName(identity.assignmentConfigMapName())
+                                .get())
+                .isNull();
+    }
+
+    @Test
+    void testNewLeadershipEpochCanProceedAfterStaleCycleFinishes() throws Exception {
+        membership.heartbeat();
+        var blockingStore = new BlockingAssignmentStore(kubernetesClient, identity);
+        coordinator.close();
+        coordinator =
+                new ShardCoordinator(
+                        kubernetesClient,
+                        identity,
+                        configuration(4, Duration.ofSeconds(10)),
+                        membership,
+                        blockingStore,
+                        new ShardAssignmentPlanner(),
+                        coordinatorExecutor,
+                        false,
+                        coordinatorNanos::get);
+
+        coordinator.onStartLeading();
+        assertThat(blockingStore.getStarted.await(5, TimeUnit.SECONDS)).isTrue();
+        coordinator.onStopLeading();
+        coordinator.onStartLeading();
+        blockingStore.allowGet.countDown();
+
+        await().atMost(Duration.ofSeconds(5))
+                .untilAsserted(
+                        () -> {
+                            assertThat(store.get()).isPresent();
+                            assertThat(store.get().orElseThrow().getAssignment().getGeneration())
+                                    .isEqualTo(1);
+                        });
+    }
+
     private KubernetesReplicaMembership membership(
             ReplicaIdentity replicaIdentity, ScheduledExecutorService executor, Clock clock) {
         return new KubernetesReplicaMembership(
@@ -508,5 +576,38 @@ class ShardCoordinatorTest {
             int logicalShards, Duration rebalanceInterval) {
         return new ReconciliationShardingConfiguration(
                 logicalShards, Duration.ofSeconds(30), rebalanceInterval);
+    }
+
+    private static class BlockingAssignmentStore extends KubernetesShardAssignmentStore {
+
+        private final CountDownLatch getStarted = new CountDownLatch(1);
+        private final CountDownLatch allowGet = new CountDownLatch(1);
+        private final CountDownLatch getCompleted = new CountDownLatch(1);
+        private boolean blockNextGet = true;
+
+        private BlockingAssignmentStore(
+                KubernetesClient kubernetesClient, ReplicaIdentity identity) {
+            super(kubernetesClient, identity);
+        }
+
+        @Override
+        public Optional<StoredAssignment> get() {
+            if (blockNextGet) {
+                blockNextGet = false;
+                getStarted.countDown();
+                try {
+                    if (!allowGet.await(5, TimeUnit.SECONDS)) {
+                        throw new AssertionError("Timed out waiting to unblock assignment read.");
+                    }
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError(
+                            "Interrupted while waiting to unblock assignment read.", interrupted);
+                } finally {
+                    getCompleted.countDown();
+                }
+            }
+            return super.get();
+        }
     }
 }
