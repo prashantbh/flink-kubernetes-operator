@@ -22,22 +22,26 @@ import org.apache.flink.kubernetes.operator.api.AbstractFlinkResource;
 import org.apache.flink.kubernetes.operator.config.FlinkConfigManager;
 import org.apache.flink.kubernetes.operator.config.KubernetesOperatorConfigOptions;
 import org.apache.flink.kubernetes.operator.reconciler.ReconciliationUtils;
+import org.apache.flink.kubernetes.operator.sharding.ResourceOwnership;
+import org.apache.flink.kubernetes.operator.sharding.StaleShardOwnershipException;
+import org.apache.flink.util.concurrent.ExecutorThreadFactory;
 
 import io.fabric8.kubernetes.api.model.HasMetadata;
 import io.fabric8.kubernetes.client.KubernetesClient;
 import io.javaoperatorsdk.operator.processing.event.ResourceID;
-import lombok.RequiredArgsConstructor;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /** Logic encapsulating canary tests. */
-@RequiredArgsConstructor
-public class CanaryResourceManager<CR extends AbstractFlinkResource<?, ?>> {
+public class CanaryResourceManager<CR extends AbstractFlinkResource<?, ?>>
+        implements AutoCloseable {
 
     private static final Logger LOG = LoggerFactory.getLogger(CanaryResourceManager.class);
 
@@ -46,9 +50,23 @@ public class CanaryResourceManager<CR extends AbstractFlinkResource<?, ?>> {
     private final ConcurrentHashMap<ResourceID, CanaryResourceState> canaryResources =
             new ConcurrentHashMap<>();
 
-    private final ScheduledExecutorService executorService = Executors.newScheduledThreadPool(3);
+    private final ScheduledExecutorService executorService =
+            Executors.newScheduledThreadPool(
+                    3, new ExecutorThreadFactory("canary-resource-health-check"));
 
     private final FlinkConfigManager configManager;
+    private final ResourceOwnership resourceOwnership;
+    private final AtomicBoolean closed = new AtomicBoolean();
+
+    public CanaryResourceManager(FlinkConfigManager configManager) {
+        this(configManager, ResourceOwnership.ALLOW_ALL);
+    }
+
+    public CanaryResourceManager(
+            FlinkConfigManager configManager, ResourceOwnership resourceOwnership) {
+        this.configManager = configManager;
+        this.resourceOwnership = resourceOwnership;
+    }
 
     public boolean allCanariesHealthy() {
         return canaryResources.values().stream().allMatch(cr -> cr.isHealthy);
@@ -57,6 +75,9 @@ public class CanaryResourceManager<CR extends AbstractFlinkResource<?, ?>> {
     public boolean handleCanaryResourceReconciliation(CR resource, KubernetesClient client) {
         if (!isCanaryResource(resource)) {
             return false;
+        }
+        if (closed.get()) {
+            return true;
         }
 
         var resourceId = ResourceID.fromResource(resource);
@@ -72,8 +93,10 @@ public class CanaryResourceManager<CR extends AbstractFlinkResource<?, ?>> {
                         previousState = new CanaryResourceState();
                     }
                     previousState.onReconcile(resource);
-                    if (firstReconcile) {
-                        updateSpecAndScheduleHealthCheck(resourceId, previousState, client);
+                    if (firstReconcile
+                            && !updateSpecAndScheduleHealthCheck(
+                                    resourceId, previousState, client)) {
+                        return null;
                     }
                     return previousState;
                 });
@@ -92,33 +115,62 @@ public class CanaryResourceManager<CR extends AbstractFlinkResource<?, ?>> {
         return true;
     }
 
-    private void updateSpecAndScheduleHealthCheck(
+    private boolean updateSpecAndScheduleHealthCheck(
             ResourceID resourceID, CanaryResourceState crs, KubernetesClient client) {
-        var canaryTimeout =
-                configManager
-                        .getDefaultConfig()
-                        .get(KubernetesOperatorConfigOptions.CANARY_RESOURCE_TIMEOUT);
-
-        Long restartNonce = crs.resource.getSpec().getRestartNonce();
-        crs.resource.getSpec().setRestartNonce(restartNonce == null ? 1L : restartNonce + 1);
-        crs.previousGeneration = crs.resource.getMetadata().getGeneration();
-
-        LOG.info("Scheduling canary check for {} in {}s", resourceID, canaryTimeout.toSeconds());
-
-        try {
-            client.resource(ReconciliationUtils.clone(crs.resource)).replace();
-        } catch (Throwable t) {
-            LOG.warn("Could not bump canary deployment, it may have been deleted", t);
+        if (closed.get()) {
+            return false;
         }
+        try (var guard = resourceOwnership.acquire(crs.resource)) {
+            if (!guard.isAcquired()) {
+                LOG.info(
+                        "Canary resource {} is no longer owned by this replica. Stopping health checks",
+                        resourceID);
+                return false;
+            }
 
-        executorService.schedule(
-                () -> checkHealth(resourceID, client),
-                canaryTimeout.toMillis(),
-                TimeUnit.MILLISECONDS);
+            var canaryTimeout =
+                    configManager
+                            .getDefaultConfig()
+                            .get(KubernetesOperatorConfigOptions.CANARY_RESOURCE_TIMEOUT);
+
+            Long restartNonce = crs.resource.getSpec().getRestartNonce();
+            crs.resource.getSpec().setRestartNonce(restartNonce == null ? 1L : restartNonce + 1);
+            crs.previousGeneration = crs.resource.getMetadata().getGeneration();
+
+            LOG.info(
+                    "Scheduling canary check for {} in {}s", resourceID, canaryTimeout.toSeconds());
+
+            try {
+                client.resource(ReconciliationUtils.clone(crs.resource)).replace();
+            } catch (StaleShardOwnershipException ownershipLost) {
+                LOG.info(
+                        "Canary resource {} lost ownership while updating. Stopping health checks",
+                        resourceID);
+                return false;
+            } catch (Throwable t) {
+                LOG.warn("Could not bump canary deployment, it may have been deleted", t);
+            }
+
+            try {
+                executorService.schedule(
+                        () -> checkHealth(resourceID, client),
+                        canaryTimeout.toMillis(),
+                        TimeUnit.MILLISECONDS);
+                return true;
+            } catch (RejectedExecutionException schedulingRejected) {
+                if (closed.get()) {
+                    return false;
+                }
+                throw schedulingRejected;
+            }
+        }
     }
 
     @VisibleForTesting
     protected void checkHealth(ResourceID resourceID, KubernetesClient client) {
+        if (closed.get()) {
+            return;
+        }
         CanaryResourceState crs = canaryResources.get(resourceID);
         if (crs == null) {
             LOG.info("Canary resource {} not found. Stopping health checks", resourceID);
@@ -139,7 +191,9 @@ public class CanaryResourceManager<CR extends AbstractFlinkResource<?, ?>> {
         }
 
         // Update spec and reschedule health check
-        updateSpecAndScheduleHealthCheck(resourceID, crs, client);
+        if (!updateSpecAndScheduleHealthCheck(resourceID, crs, client)) {
+            canaryResources.remove(resourceID, crs);
+        }
     }
 
     @VisibleForTesting
@@ -153,6 +207,14 @@ public class CanaryResourceManager<CR extends AbstractFlinkResource<?, ?>> {
             return false;
         }
         return "true".equalsIgnoreCase(labels.getOrDefault(CANARY_LABEL, "false"));
+    }
+
+    @Override
+    public void close() {
+        if (closed.compareAndSet(false, true)) {
+            canaryResources.clear();
+            executorService.shutdownNow();
+        }
     }
 
     private class CanaryResourceState {

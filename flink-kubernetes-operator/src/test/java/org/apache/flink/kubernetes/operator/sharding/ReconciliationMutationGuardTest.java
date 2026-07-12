@@ -90,6 +90,16 @@ class ReconciliationMutationGuardTest {
     }
 
     @Test
+    void testKubernetesInterceptorRejectsMutationWithoutGuard() {
+        var interceptor = mutationFencing();
+        var request = request("PATCH", null, UUID.randomUUID());
+
+        assertThatThrownBy(() -> interceptor.before(null, request, null))
+                .isInstanceOf(StaleShardOwnershipException.class)
+                .hasMessageContaining("active reconciliation guard");
+    }
+
+    @Test
     void testKubernetesRetryRetainsAndRevalidatesOriginalGuard() {
         var interceptor = mutationFencing();
         var delegate = new TestingGuard();

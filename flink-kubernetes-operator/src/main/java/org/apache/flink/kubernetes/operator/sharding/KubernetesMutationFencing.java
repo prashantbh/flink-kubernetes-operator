@@ -97,17 +97,19 @@ public class KubernetesMutationFencing implements Interceptor, AutoCloseable {
                         "A retried Kubernetes mutation no longer has an active reconciliation guard.");
             }
             ReconciliationGuard guard = ReconciliationMutationGuard.current();
-            if (guard != null) {
-                guard.validate();
-                binding = admitBinding(guard);
-                try {
-                    binding.bind(requestId);
-                    builder.setHeader(GUARD_HEADER, binding.getToken());
-                    scheduleCleanup(binding);
-                } catch (RuntimeException admissionFailure) {
-                    removeBinding(binding);
-                    throw admissionFailure;
-                }
+            if (guard == null) {
+                throw new StaleShardOwnershipException(
+                        "Kubernetes mutation requires an active reconciliation guard.");
+            }
+            guard.validate();
+            binding = admitBinding(guard);
+            try {
+                binding.bind(requestId);
+                builder.setHeader(GUARD_HEADER, binding.getToken());
+                scheduleCleanup(binding);
+            } catch (RuntimeException admissionFailure) {
+                removeBinding(binding);
+                throw admissionFailure;
             }
         }
     }

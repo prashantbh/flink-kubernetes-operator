@@ -144,6 +144,7 @@ public class FlinkStateSnapshotController
                         resourceOwnership,
                         flinkStateSnapshot,
                         josdkContext,
+                        ctx.getKubernetesClient(),
                         reconciler.cleanup(ctx));
             } catch (Exception e) {
                 eventRecorder.triggerSnapshotEvent(

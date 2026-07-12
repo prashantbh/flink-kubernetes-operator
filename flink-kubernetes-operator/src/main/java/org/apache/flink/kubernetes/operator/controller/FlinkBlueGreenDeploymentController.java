@@ -139,12 +139,13 @@ public class FlinkBlueGreenDeploymentController implements Reconciler<FlinkBlueG
                                 new FlinkBlueGreenDeploymentStatus(),
                                 josdkContext,
                                 null,
-                                ctxFactory);
+                                ctxFactory,
+                                ctxFactory.getKubernetesClient(josdkContext));
                 UpdateControl<FlinkBlueGreenDeployment> updateControl =
                         BlueGreenDeploymentService.patchStatusUpdateControl(
                                         context, INITIALIZING_BLUE, null, null)
                                 .rescheduleAfter(0);
-                statusRecorder.patchAndCacheStatus(bgDeployment, josdkContext.getClient());
+                statusRecorder.patchAndCacheStatus(bgDeployment, context.getKubernetesClient());
                 return rescheduleOnlyWhenFenced(updateControl);
             } else {
                 FlinkBlueGreenDeploymentState currentState = deploymentStatus.getBlueGreenState();
@@ -157,7 +158,8 @@ public class FlinkBlueGreenDeploymentController implements Reconciler<FlinkBlueG
                                         ? null
                                         : FlinkBlueGreenDeployments.fromSecondaryResources(
                                                 josdkContext),
-                                ctxFactory);
+                                ctxFactory,
+                                ctxFactory.getKubernetesClient(josdkContext));
 
                 LOG.debug(
                         "Processing state: {} for deployment: {}",
@@ -166,7 +168,7 @@ public class FlinkBlueGreenDeploymentController implements Reconciler<FlinkBlueG
 
                 BlueGreenStateHandler handler = handlerRegistry.getHandler(currentState);
                 UpdateControl<FlinkBlueGreenDeployment> updateControl = handler.handle(context);
-                statusRecorder.patchAndCacheStatus(bgDeployment, josdkContext.getClient());
+                statusRecorder.patchAndCacheStatus(bgDeployment, context.getKubernetesClient());
                 return rescheduleOnlyWhenFenced(updateControl);
             }
         }

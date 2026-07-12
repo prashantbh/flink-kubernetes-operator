@@ -56,7 +56,7 @@ public class BlueGreenKubernetesService {
 
     public static void deployCluster(BlueGreenContext context, FlinkDeployment flinkDeployment) {
         // Deploy
-        context.getJosdkContext().getClient().resource(flinkDeployment).createOrReplace();
+        context.getKubernetesClient().resource(flinkDeployment).createOrReplace();
     }
 
     /**
@@ -79,17 +79,12 @@ public class BlueGreenKubernetesService {
     public static void updateFlinkDeployment(
             FlinkDeployment nextDeployment, BlueGreenContext context) {
         String namespace = context.getBgDeployment().getMetadata().getNamespace();
-        context.getJosdkContext()
-                .getClient()
-                .resource(nextDeployment)
-                .inNamespace(namespace)
-                .update();
+        context.getKubernetesClient().resource(nextDeployment).inNamespace(namespace).update();
     }
 
     public static void replaceFlinkBlueGreenDeployment(BlueGreenContext context) {
         String namespace = context.getBgDeployment().getMetadata().getNamespace();
-        context.getJosdkContext()
-                .getClient()
+        context.getKubernetesClient()
                 .resource(context.getBgDeployment())
                 .inNamespace(namespace)
                 .replace();
@@ -106,8 +101,7 @@ public class BlueGreenKubernetesService {
             FlinkDeployment currentDeployment, BlueGreenContext context) {
         String deploymentName = currentDeployment.getMetadata().getName();
         List<StatusDetails> deletedStatus =
-                context.getJosdkContext()
-                        .getClient()
+                context.getKubernetesClient()
                         .resources(FlinkDeployment.class)
                         .inNamespace(currentDeployment.getMetadata().getNamespace())
                         .withName(deploymentName)

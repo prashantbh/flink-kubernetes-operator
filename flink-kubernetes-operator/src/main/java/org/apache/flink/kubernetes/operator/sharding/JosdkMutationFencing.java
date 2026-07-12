@@ -19,6 +19,7 @@
 package org.apache.flink.kubernetes.operator.sharding;
 
 import io.fabric8.kubernetes.api.model.HasMetadata;
+import io.fabric8.kubernetes.client.KubernetesClient;
 import io.javaoperatorsdk.operator.api.reconciler.Context;
 import io.javaoperatorsdk.operator.api.reconciler.DeleteControl;
 
@@ -33,6 +34,7 @@ public final class JosdkMutationFencing {
             ResourceOwnership ownership,
             R resource,
             Context<R> context,
+            KubernetesClient reconciliationClient,
             DeleteControl deleteControl) {
         if (ownership == ResourceOwnership.ALLOW_ALL || !deleteControl.isRemoveFinalizer()) {
             return deleteControl;
@@ -44,7 +46,7 @@ public final class JosdkMutationFencing {
             var updatedFinalizers = new ArrayList<>(finalizers);
             updatedFinalizers.remove(finalizer);
             resource.getMetadata().setFinalizers(updatedFinalizers);
-            context.getClient().resource(resource).lockResourceVersion().update();
+            reconciliationClient.resource(resource).lockResourceVersion().update();
         }
         return DeleteControl.noFinalizerRemoval();
     }

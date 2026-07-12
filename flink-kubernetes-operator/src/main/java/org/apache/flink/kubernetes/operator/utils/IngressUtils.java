@@ -19,7 +19,6 @@ package org.apache.flink.kubernetes.operator.utils;
 
 import org.apache.flink.configuration.Configuration;
 import org.apache.flink.configuration.RestOptions;
-import org.apache.flink.kubernetes.operator.api.FlinkBlueGreenDeployment;
 import org.apache.flink.kubernetes.operator.api.FlinkDeployment;
 import org.apache.flink.kubernetes.operator.api.spec.FlinkBlueGreenDeploymentSpec;
 import org.apache.flink.kubernetes.operator.api.spec.FlinkDeploymentSpec;
@@ -43,7 +42,6 @@ import io.fabric8.kubernetes.api.model.networking.v1beta1.Ingress;
 import io.fabric8.kubernetes.api.model.networking.v1beta1.IngressTLS;
 import io.fabric8.kubernetes.client.KubernetesClient;
 import io.fabric8.kubernetes.client.dsl.NonDeletingOperation;
-import io.javaoperatorsdk.operator.api.reconciler.Context;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
 import org.slf4j.Logger;
@@ -127,12 +125,13 @@ public class IngressUtils {
             BlueGreenContext context,
             boolean operatorManagedIngress,
             FlinkDeployment targetFlinkDeployment,
-            Configuration effectiveConfig,
-            Context<FlinkBlueGreenDeployment> client) {
+            Configuration effectiveConfig) {
         if (!operatorManagedIngress) {
             LOG.info("Skipping rerouting of of Blue Green Ingress, not operator managed ingress ");
             return;
         }
+        var client = context.getKubernetesClient();
+        var josdkContext = context.getJosdkContext();
         FlinkBlueGreenDeploymentSpec flinkBlueGreenDeploymentSpec =
                 context.getBgDeployment().getSpec();
         var objectMeta = context.getBgDeployment().getMetadata();
@@ -142,23 +141,22 @@ public class IngressUtils {
                             objectMeta,
                             flinkBlueGreenDeploymentSpec.getIngress(),
                             effectiveConfig,
-                            client.getClient(),
+                            client,
                             targetFlinkDeployment.getMetadata().getName() + REST_SVC_NAME_SUFFIX);
             setOwnerReference(context.getBgDeployment(), Collections.singletonList(ingress));
-            client.getClient()
-                    .resource(ingress)
+            client.resource(ingress)
                     .inNamespace(objectMeta.getNamespace())
                     .createOr(NonDeletingOperation::update);
         } else {
             Optional<? extends HasMetadata> ingress;
-            if (ingressInNetworkingV1(client.getClient())) {
+            if (ingressInNetworkingV1(client)) {
                 ingress =
-                        client.getSecondaryResource(
+                        josdkContext.getSecondaryResource(
                                 io.fabric8.kubernetes.api.model.networking.v1.Ingress.class);
             } else {
-                ingress = client.getSecondaryResource(Ingress.class);
+                ingress = josdkContext.getSecondaryResource(Ingress.class);
             }
-            ingress.ifPresent(i -> client.getClient().resource(i).delete());
+            ingress.ifPresent(i -> client.resource(i).delete());
         }
     }
 

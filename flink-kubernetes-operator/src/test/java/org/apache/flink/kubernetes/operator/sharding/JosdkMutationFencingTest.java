@@ -77,7 +77,11 @@ class JosdkMutationFencingTest {
 
         var result =
                 JosdkMutationFencing.completeFinalizerRemoval(
-                        ignored -> true, resource, context, DeleteControl.defaultDelete());
+                        ignored -> true,
+                        resource,
+                        context,
+                        kubernetesClient,
+                        DeleteControl.defaultDelete());
 
         assertThat(result.isRemoveFinalizer()).isFalse();
         assertThat(kubernetesClient.resource(resource).get().getMetadata().getFinalizers())

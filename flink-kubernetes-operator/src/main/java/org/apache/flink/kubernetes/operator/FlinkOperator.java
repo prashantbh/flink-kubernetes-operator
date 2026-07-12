@@ -38,6 +38,7 @@ import org.apache.flink.kubernetes.operator.health.CanaryResourceManager;
 import org.apache.flink.kubernetes.operator.health.HealthProbe;
 import org.apache.flink.kubernetes.operator.health.OperatorHealthService;
 import org.apache.flink.kubernetes.operator.listener.ListenerUtils;
+import org.apache.flink.kubernetes.operator.metrics.KubernetesClientMetrics;
 import org.apache.flink.kubernetes.operator.metrics.KubernetesOperatorMetricGroup;
 import org.apache.flink.kubernetes.operator.metrics.MetricManager;
 import org.apache.flink.kubernetes.operator.metrics.OperatorJosdkMetrics;
@@ -75,8 +76,10 @@ import org.slf4j.LoggerFactory;
 import javax.annotation.Nullable;
 
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Set;
 import java.util.concurrent.Executors;
 
@@ -87,6 +90,8 @@ public class FlinkOperator {
     private final Operator operator;
 
     private final KubernetesClient client;
+    private final KubernetesClient reconciliationClient;
+    private final boolean closeReconciliationClient;
     private final FlinkResourceContextFactory ctxFactory;
     private final FlinkConfigManager configManager;
     private final Set<FlinkResourceValidator> validators;
@@ -94,6 +99,7 @@ public class FlinkOperator {
     private final KubernetesOperatorMetricGroup metricGroup;
     private final Collection<FlinkResourceListener> listeners;
     private final OperatorHealthService operatorHealthService;
+    private final List<CanaryResourceManager<?>> canaryResourceManagers = new ArrayList<>();
 
     private final EventRecorder eventRecorder;
     private final Configuration baseConfig;
@@ -136,24 +142,37 @@ public class FlinkOperator {
         this.metricGroup = OperatorMetricUtils.initOperatorMetrics(baseConfig);
         KubernetesMutationFencing configuredMutationFencing = null;
         if (client == null) {
+            var operatorConfig = configManager.getOperatorConfiguration();
+            KubernetesClientMetrics kubernetesClientMetrics =
+                    operatorConfig.isKubernetesClientMetricsEnabled()
+                            ? new KubernetesClientMetrics(this.metricGroup, operatorConfig)
+                            : null;
+            this.client =
+                    KubernetesClientUtils.getKubernetesClient(null, kubernetesClientMetrics, null);
             if (shardingConfiguration.isEnabled()) {
                 configuredMutationFencing = new KubernetesMutationFencing();
-            }
-            try {
-                this.client =
-                        KubernetesClientUtils.getKubernetesClient(
-                                configManager.getOperatorConfiguration(),
-                                this.metricGroup,
-                                null,
-                                configuredMutationFencing);
-            } catch (RuntimeException clientCreationFailure) {
-                if (configuredMutationFencing != null) {
+                try {
+                    this.reconciliationClient =
+                            KubernetesClientUtils.getKubernetesClient(
+                                    null, kubernetesClientMetrics, configuredMutationFencing);
+                } catch (RuntimeException clientCreationFailure) {
                     configuredMutationFencing.close();
+                    try {
+                        this.client.close();
+                    } catch (RuntimeException clientCloseFailure) {
+                        clientCreationFailure.addSuppressed(clientCloseFailure);
+                    }
+                    throw clientCreationFailure;
                 }
-                throw clientCreationFailure;
+                this.closeReconciliationClient = true;
+            } else {
+                this.reconciliationClient = this.client;
+                this.closeReconciliationClient = false;
             }
         } else {
             this.client = client;
+            this.reconciliationClient = client;
+            this.closeReconciliationClient = false;
         }
         this.mutationFencing = configuredMutationFencing;
         if (shardingConfiguration.isEnabled()) {
@@ -175,13 +194,14 @@ public class FlinkOperator {
         this.operator = createOperator();
         this.validators = ValidatorUtils.discoverValidators(configManager);
         this.listeners = ListenerUtils.discoverListeners(configManager);
-        this.eventRecorder = EventRecorder.create(client, listeners);
+        this.eventRecorder = EventRecorder.create(reconciliationClient, listeners);
         this.ctxFactory =
                 new FlinkResourceContextFactory(
                         configManager,
                         metricGroup,
                         eventRecorder,
-                        shardingConfiguration.isEnabled());
+                        shardingConfiguration.isEnabled(),
+                        reconciliationClient);
         PluginManager pluginManager = PluginUtils.createPluginManagerFromRootFolder(baseConfig);
         FileSystem.initialize(baseConfig, pluginManager);
         this.operatorHealthService = OperatorHealthService.fromConfig(configManager);
@@ -245,13 +265,17 @@ public class FlinkOperator {
     void registerDeploymentController() {
         var metricManager =
                 MetricManager.createFlinkDeploymentMetricManager(baseConfig, metricGroup);
-        var statusRecorder = StatusRecorder.create(client, metricManager, listeners);
+        var statusRecorder = StatusRecorder.create(reconciliationClient, metricManager, listeners);
         var clusterResourceManager =
-                ClusterResourceManager.of(configManager.getDefaultConfig(), client);
-        var autoscaler = AutoscalerFactory.create(client, eventRecorder, clusterResourceManager);
+                ClusterResourceManager.of(configManager.getDefaultConfig(), reconciliationClient);
+        var autoscaler =
+                AutoscalerFactory.create(
+                        reconciliationClient, eventRecorder, clusterResourceManager);
         var reconcilerFactory = new ReconcilerFactory(eventRecorder, statusRecorder, autoscaler);
         var observerFactory = new FlinkDeploymentObserverFactory(eventRecorder);
-        var canaryResourceManager = new CanaryResourceManager<FlinkDeployment>(configManager);
+        var canaryResourceManager =
+                new CanaryResourceManager<FlinkDeployment>(configManager, resourceOwnership);
+        canaryResourceManagers.add(canaryResourceManager);
         HealthProbe.INSTANCE.registerCanaryResourceManager(canaryResourceManager);
 
         var controller =
@@ -270,14 +294,16 @@ public class FlinkOperator {
 
     @VisibleForTesting
     void registerSessionJobController() {
-        var eventRecorder = EventRecorder.create(client, listeners);
+        var eventRecorder = EventRecorder.create(reconciliationClient, listeners);
         var metricManager =
                 MetricManager.createFlinkSessionJobMetricManager(baseConfig, metricGroup);
-        var statusRecorder = StatusRecorder.create(client, metricManager, listeners);
-        var autoscaler = AutoscalerFactory.create(client, eventRecorder, null);
+        var statusRecorder = StatusRecorder.create(reconciliationClient, metricManager, listeners);
+        var autoscaler = AutoscalerFactory.create(reconciliationClient, eventRecorder, null);
         var reconciler = new SessionJobReconciler(eventRecorder, statusRecorder, autoscaler);
         var observer = new FlinkSessionJobObserver(eventRecorder);
-        var canaryResourceManager = new CanaryResourceManager<FlinkSessionJob>(configManager);
+        var canaryResourceManager =
+                new CanaryResourceManager<FlinkSessionJob>(configManager, resourceOwnership);
+        canaryResourceManagers.add(canaryResourceManager);
         HealthProbe.INSTANCE.registerCanaryResourceManager(canaryResourceManager);
 
         var controller =
@@ -303,8 +329,9 @@ public class FlinkOperator {
         var metricManager =
                 MetricManager.createFlinkStateSnapshotMetricManager(baseConfig, metricGroup);
         var statusRecorder =
-                StatusRecorder.createForFlinkStateSnapshot(client, metricManager, listeners);
-        var eventRecorder = EventRecorder.create(client, listeners);
+                StatusRecorder.createForFlinkStateSnapshot(
+                        reconciliationClient, metricManager, listeners);
+        var eventRecorder = EventRecorder.create(reconciliationClient, listeners);
         var reconciler = new StateSnapshotReconciler(ctxFactory, eventRecorder);
         var observer = new StateSnapshotObserver(ctxFactory, eventRecorder);
         var controller =
@@ -325,7 +352,8 @@ public class FlinkOperator {
         var metricManager =
                 MetricManager.createFlinkBlueGreenDeploymentMetricManager(baseConfig, metricGroup);
         var statusRecorder =
-                StatusRecorder.createForFlinkBlueGreenDeployment(client, metricManager, listeners);
+                StatusRecorder.createForFlinkBlueGreenDeployment(
+                        reconciliationClient, metricManager, listeners);
         var controller =
                 new FlinkBlueGreenDeploymentController(
                         ctxFactory, configManager, statusRecorder, resourceOwnership);
@@ -391,6 +419,14 @@ public class FlinkOperator {
                 } catch (RuntimeException shardingStopFailure) {
                     startupFailure.addSuppressed(shardingStopFailure);
                 }
+                closeCanaryResourceManagers();
+                if (closeReconciliationClient) {
+                    try {
+                        reconciliationClient.close();
+                    } catch (RuntimeException clientCloseFailure) {
+                        startupFailure.addSuppressed(clientCloseFailure);
+                    }
+                }
                 if (mutationFencing != null) {
                     mutationFencing.close();
                 }
@@ -436,6 +472,18 @@ public class FlinkOperator {
                     }
                 }
             }
+            closeCanaryResourceManagers();
+            if (closeReconciliationClient) {
+                try {
+                    reconciliationClient.close();
+                } catch (RuntimeException clientCloseFailure) {
+                    if (stopFailure == null) {
+                        stopFailure = clientCloseFailure;
+                    } else {
+                        stopFailure.addSuppressed(clientCloseFailure);
+                    }
+                }
+            }
             if (mutationFencing != null) {
                 mutationFencing.close();
             }
@@ -443,6 +491,14 @@ public class FlinkOperator {
         if (stopFailure != null) {
             throw stopFailure;
         }
+    }
+
+    private void closeCanaryResourceManagers() {
+        canaryResourceManagers.forEach(
+                canaryResourceManager -> {
+                    HealthProbe.INSTANCE.unregisterCanaryResourceManager(canaryResourceManager);
+                    canaryResourceManager.close();
+                });
     }
 
     private Duration shutdownPhaseTimeout() {

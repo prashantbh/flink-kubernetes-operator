@@ -24,22 +24,52 @@ import org.apache.flink.kubernetes.operator.api.status.FlinkBlueGreenDeploymentS
 import org.apache.flink.kubernetes.operator.controller.FlinkBlueGreenDeployments;
 import org.apache.flink.kubernetes.operator.service.FlinkResourceContextFactory;
 
+import io.fabric8.kubernetes.client.KubernetesClient;
 import io.javaoperatorsdk.operator.api.reconciler.Context;
 import lombok.Getter;
-import lombok.RequiredArgsConstructor;
 
 /**
  * Simplified context object containing all the necessary state and dependencies for Blue/Green
  * deployment state transitions.
  */
 @Getter
-@RequiredArgsConstructor
 public class BlueGreenContext {
     private final FlinkBlueGreenDeployment bgDeployment;
     private final FlinkBlueGreenDeploymentStatus deploymentStatus;
     private final Context<FlinkBlueGreenDeployment> josdkContext;
     private final FlinkBlueGreenDeployments deployments;
     private final FlinkResourceContextFactory ctxFactory;
+    private final KubernetesClient kubernetesClient;
+
+    public BlueGreenContext(
+            FlinkBlueGreenDeployment bgDeployment,
+            FlinkBlueGreenDeploymentStatus deploymentStatus,
+            Context<FlinkBlueGreenDeployment> josdkContext,
+            FlinkBlueGreenDeployments deployments,
+            FlinkResourceContextFactory ctxFactory) {
+        this(
+                bgDeployment,
+                deploymentStatus,
+                josdkContext,
+                deployments,
+                ctxFactory,
+                josdkContext == null ? null : josdkContext.getClient());
+    }
+
+    public BlueGreenContext(
+            FlinkBlueGreenDeployment bgDeployment,
+            FlinkBlueGreenDeploymentStatus deploymentStatus,
+            Context<FlinkBlueGreenDeployment> josdkContext,
+            FlinkBlueGreenDeployments deployments,
+            FlinkResourceContextFactory ctxFactory,
+            KubernetesClient kubernetesClient) {
+        this.bgDeployment = bgDeployment;
+        this.deploymentStatus = deploymentStatus;
+        this.josdkContext = josdkContext;
+        this.deployments = deployments;
+        this.ctxFactory = ctxFactory;
+        this.kubernetesClient = kubernetesClient;
+    }
 
     public String getDeploymentName() {
         return bgDeployment.getMetadata().getName();

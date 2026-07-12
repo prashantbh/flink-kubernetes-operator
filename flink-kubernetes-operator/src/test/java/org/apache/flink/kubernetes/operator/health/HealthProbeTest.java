@@ -46,6 +46,7 @@ import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.apache.flink.shaded.netty4.io.netty.handler.codec.http.HttpResponseStatus.OK;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -208,6 +209,39 @@ public class HealthProbeTest {
         canaryManager.handleCanaryResourceReconciliation(ReconciliationUtils.clone(canary), client);
         canaryManager.checkHealth(ResourceID.fromResource(canary), client);
         assertTrue(HealthProbe.INSTANCE.isHealthy());
+        HealthProbe.INSTANCE.unregisterCanaryResourceManager(canaryManager);
+        canaryManager.close();
+    }
+
+    @Test
+    public void testCanaryHealthCheckStopsAfterOwnershipLoss() {
+        var owner = new AtomicBoolean(true);
+        var canaryManager =
+                new CanaryResourceManager<FlinkDeployment>(
+                        new FlinkConfigManager(new Configuration()), resource -> owner.get());
+        var canary = TestUtils.createCanaryDeployment();
+
+        canaryManager.handleCanaryResourceReconciliation(ReconciliationUtils.clone(canary), client);
+        assertEquals(1, canaryManager.getNumberOfActiveCanaries());
+
+        owner.set(false);
+        canaryManager.checkHealth(ResourceID.fromResource(canary), client);
+
+        assertEquals(0, canaryManager.getNumberOfActiveCanaries());
+        canaryManager.close();
+    }
+
+    @Test
+    public void testCanaryReconciliationDoesNotStartWithoutOwnership() {
+        var canaryManager =
+                new CanaryResourceManager<FlinkDeployment>(
+                        new FlinkConfigManager(new Configuration()), resource -> false);
+
+        canaryManager.handleCanaryResourceReconciliation(
+                TestUtils.createCanaryDeployment(), client);
+
+        assertEquals(0, canaryManager.getNumberOfActiveCanaries());
+        canaryManager.close();
     }
 
     private boolean callHealthEndpoint(Configuration conf) throws Exception {

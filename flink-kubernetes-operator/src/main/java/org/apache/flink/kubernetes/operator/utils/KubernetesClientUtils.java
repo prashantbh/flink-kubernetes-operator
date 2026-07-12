@@ -58,16 +58,25 @@ public class KubernetesClientUtils {
             MetricGroup metricGroup,
             Config kubernetesClientConfig,
             KubernetesMutationFencing mutationFencing) {
+        KubernetesClientMetrics clientMetrics =
+                operatorConfig.isKubernetesClientMetricsEnabled()
+                        ? new KubernetesClientMetrics(metricGroup, operatorConfig)
+                        : null;
+        return getKubernetesClient(kubernetesClientConfig, clientMetrics, mutationFencing);
+    }
 
+    public static KubernetesClient getKubernetesClient(
+            Config kubernetesClientConfig,
+            KubernetesClientMetrics clientMetrics,
+            KubernetesMutationFencing mutationFencing) {
         var clientBuilder = new KubernetesClientBuilder().withConfig(kubernetesClientConfig);
 
-        if (operatorConfig.isKubernetesClientMetricsEnabled() || mutationFencing != null) {
+        if (clientMetrics != null || mutationFencing != null) {
             clientBuilder.withHttpClientBuilderConsumer(
                     httpClientBuilder -> {
-                        if (operatorConfig.isKubernetesClientMetricsEnabled()) {
+                        if (clientMetrics != null) {
                             httpClientBuilder.addOrReplaceInterceptor(
-                                    METRICS_INTERCEPTOR_NAME,
-                                    new KubernetesClientMetrics(metricGroup, operatorConfig));
+                                    METRICS_INTERCEPTOR_NAME, clientMetrics);
                         }
                         if (mutationFencing != null) {
                             if (!(httpClientBuilder instanceof StandardHttpClientBuilder)) {

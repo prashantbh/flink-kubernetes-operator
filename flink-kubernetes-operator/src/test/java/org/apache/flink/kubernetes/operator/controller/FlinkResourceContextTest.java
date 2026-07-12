@@ -29,12 +29,14 @@ import org.apache.flink.kubernetes.operator.config.KubernetesOperatorConfigOptio
 import org.apache.flink.kubernetes.operator.service.FlinkService;
 
 import io.fabric8.kubernetes.api.model.HasMetadata;
+import io.fabric8.kubernetes.client.KubernetesClient;
 import io.javaoperatorsdk.operator.api.reconciler.Context;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
 
+import java.lang.reflect.Proxy;
 import java.time.Duration;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
@@ -42,6 +44,7 @@ import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Resource Context tests. */
@@ -148,6 +151,27 @@ public class FlinkResourceContextTest {
         assertTrue(sessionJobCtx.getObserveConfig() == conf);
         assertTrue(sessionJobCtx.getObserveConfig() == conf);
         assertEquals(2, counter.get());
+    }
+
+    @Test
+    void testExplicitReconciliationClientOverridesJosdkClient() {
+        var reconciliationClient =
+                (KubernetesClient)
+                        Proxy.newProxyInstance(
+                                KubernetesClient.class.getClassLoader(),
+                                new Class<?>[] {KubernetesClient.class},
+                                (proxy, method, args) -> null);
+        var ctx =
+                new FlinkDeploymentContext(
+                        TestUtils.buildApplicationCluster(),
+                        josdkCtx,
+                        null,
+                        configManager,
+                        serviceFactory,
+                        null,
+                        reconciliationClient);
+
+        assertSame(reconciliationClient, ctx.getKubernetesClient());
     }
 
     FlinkResourceContext getContext(AbstractFlinkResource<?, ?> cr) {

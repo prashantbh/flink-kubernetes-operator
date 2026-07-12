@@ -118,7 +118,7 @@ public class FlinkSessionJobController
                 return UpdateControl.noUpdate();
             }
             if (canaryResourceManager.handleCanaryResourceReconciliation(
-                    flinkSessionJob, josdkContext.getClient())) {
+                    flinkSessionJob, ctxFactory.getKubernetesClient(josdkContext))) {
                 return UpdateControl.noUpdate();
             }
 
@@ -159,9 +159,14 @@ public class FlinkSessionJobController
             if (!guard.isAcquired()) {
                 return DeleteControl.noFinalizerRemoval();
             }
+            var reconciliationClient = ctxFactory.getKubernetesClient(josdkContext);
             if (canaryResourceManager.handleCanaryResourceDeletion(sessionJob)) {
                 return JosdkMutationFencing.completeFinalizerRemoval(
-                        resourceOwnership, sessionJob, josdkContext, DeleteControl.defaultDelete());
+                        resourceOwnership,
+                        sessionJob,
+                        josdkContext,
+                        reconciliationClient,
+                        DeleteControl.defaultDelete());
             }
             eventRecorder.triggerEvent(
                     sessionJob,
@@ -169,7 +174,7 @@ public class FlinkSessionJobController
                     EventRecorder.Reason.Cleanup,
                     EventRecorder.Component.Operator,
                     "Cleaning up FlinkSessionJob",
-                    josdkContext.getClient());
+                    reconciliationClient);
             statusRecorder.updateStatusFromCache(sessionJob);
             sessionJob.getStatus().setLifecycleState(ResourceLifecycleState.DELETING);
             var ctx = ctxFactory.getResourceContext(sessionJob, josdkContext);
@@ -188,7 +193,11 @@ public class FlinkSessionJobController
                 statusRecorder.patchAndCacheStatus(sessionJob, ctx.getKubernetesClient());
             }
             return JosdkMutationFencing.completeFinalizerRemoval(
-                    resourceOwnership, sessionJob, josdkContext, deleteControl);
+                    resourceOwnership,
+                    sessionJob,
+                    josdkContext,
+                    reconciliationClient,
+                    deleteControl);
         }
     }
 

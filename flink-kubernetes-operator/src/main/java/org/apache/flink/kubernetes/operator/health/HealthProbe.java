@@ -22,9 +22,9 @@ import lombok.Getter;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 /** Flink operator health probe. */
 public enum HealthProbe {
@@ -36,10 +36,15 @@ public enum HealthProbe {
 
     private InformerHealthSummary previousInformerHealthSummary;
 
-    private final List<CanaryResourceManager<?>> canaryResourceManagers = new ArrayList<>();
+    private final List<CanaryResourceManager<?>> canaryResourceManagers =
+            new CopyOnWriteArrayList<>();
 
     public void registerCanaryResourceManager(CanaryResourceManager<?> canaryResourceManager) {
         canaryResourceManagers.add(canaryResourceManager);
+    }
+
+    public void unregisterCanaryResourceManager(CanaryResourceManager<?> canaryResourceManager) {
+        canaryResourceManagers.remove(canaryResourceManager);
     }
 
     public void setRuntimeInfo(RuntimeInfo runtimeInfo) {

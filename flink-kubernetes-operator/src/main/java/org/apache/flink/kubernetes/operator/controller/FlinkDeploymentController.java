@@ -123,9 +123,14 @@ public class FlinkDeploymentController
             if (!guard.isAcquired()) {
                 return DeleteControl.noFinalizerRemoval();
             }
+            var reconciliationClient = ctxFactory.getKubernetesClient(josdkContext);
             if (canaryResourceManager.handleCanaryResourceDeletion(flinkApp)) {
                 return JosdkMutationFencing.completeFinalizerRemoval(
-                        resourceOwnership, flinkApp, josdkContext, DeleteControl.defaultDelete());
+                        resourceOwnership,
+                        flinkApp,
+                        josdkContext,
+                        reconciliationClient,
+                        DeleteControl.defaultDelete());
             }
             eventRecorder.triggerEvent(
                     flinkApp,
@@ -133,7 +138,7 @@ public class FlinkDeploymentController
                     EventRecorder.Reason.Cleanup,
                     EventRecorder.Component.Operator,
                     "Cleaning up FlinkDeployment",
-                    josdkContext.getClient());
+                    reconciliationClient);
             statusRecorder.updateStatusFromCache(flinkApp);
             flinkApp.getStatus().setLifecycleState(ResourceLifecycleState.DELETING);
             var ctx = ctxFactory.getResourceContext(flinkApp, josdkContext);
@@ -152,7 +157,7 @@ public class FlinkDeploymentController
                 statusRecorder.patchAndCacheStatus(flinkApp, ctx.getKubernetesClient());
             }
             return JosdkMutationFencing.completeFinalizerRemoval(
-                    resourceOwnership, flinkApp, josdkContext, deleteControl);
+                    resourceOwnership, flinkApp, josdkContext, reconciliationClient, deleteControl);
         }
     }
 
@@ -165,7 +170,7 @@ public class FlinkDeploymentController
                 return UpdateControl.noUpdate();
             }
             if (canaryResourceManager.handleCanaryResourceReconciliation(
-                    flinkApp, josdkContext.getClient())) {
+                    flinkApp, ctxFactory.getKubernetesClient(josdkContext))) {
                 return UpdateControl.noUpdate();
             }
 

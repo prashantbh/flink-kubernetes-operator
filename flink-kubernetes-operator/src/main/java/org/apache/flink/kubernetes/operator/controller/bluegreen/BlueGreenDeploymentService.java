@@ -768,8 +768,7 @@ public class BlueGreenDeploymentService {
                 context,
                 true,
                 activeDeployment,
-                flinkResourceContext.getDeployConfig(activeDeployment.getSpec()),
-                context.getJosdkContext());
+                flinkResourceContext.getDeployConfig(activeDeployment.getSpec()));
 
         LOG.info(
                 "Successfully reconciled ingress for active deployment: {}",
@@ -808,8 +807,7 @@ public class BlueGreenDeploymentService {
                 blueGreenContext,
                 flinkResourceContext.getOperatorConfig().isManageIngress(),
                 activeDeployment,
-                flinkResourceContext.getDeployConfig(activeDeployment.getSpec()),
-                blueGreenContext.getJosdkContext());
+                flinkResourceContext.getDeployConfig(activeDeployment.getSpec()));
     }
 
     // ==================== Common Utility Methods ====================

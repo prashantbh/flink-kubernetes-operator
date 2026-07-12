@@ -36,11 +36,14 @@ import org.apache.flink.kubernetes.operator.utils.EventRecorder;
 import org.apache.flink.util.concurrent.ExecutorThreadFactory;
 
 import com.google.common.collect.ImmutableMap;
+import io.fabric8.kubernetes.client.KubernetesClient;
 import io.javaoperatorsdk.operator.api.reconciler.Context;
 import io.javaoperatorsdk.operator.processing.event.ResourceID;
 import lombok.Data;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+
+import javax.annotation.Nullable;
 
 import java.time.Instant;
 import java.util.Map;
@@ -71,6 +74,7 @@ public class FlinkResourceContextFactory {
     private final KubernetesOperatorMetricGroup operatorMetricGroup;
     private final EventRecorder eventRecorder;
     private final boolean mutationFencingEnabled;
+    @Nullable private final KubernetesClient reconciliationClient;
 
     protected final Map<Tuple2<Class<?>, ResourceID>, KubernetesResourceMetricGroup>
             resourceMetricGroups = new ConcurrentHashMap<>();
@@ -79,7 +83,7 @@ public class FlinkResourceContextFactory {
             FlinkConfigManager configManager,
             KubernetesOperatorMetricGroup operatorMetricGroup,
             EventRecorder eventRecorder) {
-        this(configManager, operatorMetricGroup, eventRecorder, false);
+        this(configManager, operatorMetricGroup, eventRecorder, false, null);
     }
 
     public FlinkResourceContextFactory(
@@ -87,10 +91,20 @@ public class FlinkResourceContextFactory {
             KubernetesOperatorMetricGroup operatorMetricGroup,
             EventRecorder eventRecorder,
             boolean mutationFencingEnabled) {
+        this(configManager, operatorMetricGroup, eventRecorder, mutationFencingEnabled, null);
+    }
+
+    public FlinkResourceContextFactory(
+            FlinkConfigManager configManager,
+            KubernetesOperatorMetricGroup operatorMetricGroup,
+            EventRecorder eventRecorder,
+            boolean mutationFencingEnabled,
+            @Nullable KubernetesClient reconciliationClient) {
         this.configManager = configManager;
         this.operatorMetricGroup = operatorMetricGroup;
         this.eventRecorder = eventRecorder;
         this.mutationFencingEnabled = mutationFencingEnabled;
+        this.reconciliationClient = reconciliationClient;
         this.artifactManager = new ArtifactManager(configManager);
         this.clientExecutorService =
                 Executors.newFixedThreadPool(
@@ -105,7 +119,8 @@ public class FlinkResourceContextFactory {
                 savepoint.getStatus().toBuilder().build(),
                 ImmutableMap.copyOf(savepoint.getMetadata().getLabels()),
                 josdkContext,
-                configManager);
+                configManager,
+                getKubernetesClient(josdkContext));
     }
 
     public <CR extends AbstractFlinkResource<?, ?>> FlinkResourceContext<CR> getResourceContext(
@@ -134,7 +149,8 @@ public class FlinkResourceContextFactory {
                             configManager,
                             this::getFlinkService,
                             lastRecordedExceptionCache.computeIfAbsent(
-                                    resourceId, id -> new ExceptionCacheEntry()));
+                                    resourceId, id -> new ExceptionCacheEntry()),
+                            getKubernetesClient(josdkContext));
         } else if (resource instanceof FlinkSessionJob) {
             var resourceId = ResourceID.fromResource(resource);
             var flinkSessionJobId = jobId;
@@ -146,11 +162,16 @@ public class FlinkResourceContextFactory {
                             configManager,
                             this::getFlinkService,
                             lastRecordedExceptionCache.computeIfAbsent(
-                                    resourceId, id -> new ExceptionCacheEntry()));
+                                    resourceId, id -> new ExceptionCacheEntry()),
+                            getKubernetesClient(josdkContext));
         } else {
             throw new IllegalArgumentException(
                     "Unknown resource type " + resource.getClass().getSimpleName());
         }
+    }
+
+    public KubernetesClient getKubernetesClient(Context<?> josdkContext) {
+        return reconciliationClient == null ? josdkContext.getClient() : reconciliationClient;
     }
 
     @VisibleForTesting

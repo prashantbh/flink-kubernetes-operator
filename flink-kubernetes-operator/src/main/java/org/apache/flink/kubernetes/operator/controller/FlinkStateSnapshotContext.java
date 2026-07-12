@@ -31,14 +31,12 @@ import org.apache.flink.kubernetes.operator.config.FlinkOperatorConfiguration;
 import io.fabric8.kubernetes.client.KubernetesClient;
 import io.javaoperatorsdk.operator.api.reconciler.Context;
 import lombok.Getter;
-import lombok.RequiredArgsConstructor;
 
 import java.util.Map;
 import java.util.Optional;
 
 /** Context for reconciling a snapshot. */
 @Getter
-@RequiredArgsConstructor
 public class FlinkStateSnapshotContext {
 
     private final FlinkStateSnapshot resource;
@@ -46,6 +44,7 @@ public class FlinkStateSnapshotContext {
     private final Map<String, String> originalLabels;
     private final Context<FlinkStateSnapshot> josdkContext;
     private final FlinkConfigManager configManager;
+    private final KubernetesClient kubernetesClient;
 
     @Getter(lazy = true)
     private final FlinkOperatorConfiguration operatorConfig = operatorConfig();
@@ -55,6 +54,36 @@ public class FlinkStateSnapshotContext {
 
     @Getter(lazy = true)
     private final FlinkDeployment referencedJobFlinkDeployment = referencedJobFlinkDeployment();
+
+    public FlinkStateSnapshotContext(
+            FlinkStateSnapshot resource,
+            FlinkStateSnapshotStatus originalStatus,
+            Map<String, String> originalLabels,
+            Context<FlinkStateSnapshot> josdkContext,
+            FlinkConfigManager configManager) {
+        this(
+                resource,
+                originalStatus,
+                originalLabels,
+                josdkContext,
+                configManager,
+                josdkContext.getClient());
+    }
+
+    public FlinkStateSnapshotContext(
+            FlinkStateSnapshot resource,
+            FlinkStateSnapshotStatus originalStatus,
+            Map<String, String> originalLabels,
+            Context<FlinkStateSnapshot> josdkContext,
+            FlinkConfigManager configManager,
+            KubernetesClient kubernetesClient) {
+        this.resource = resource;
+        this.originalStatus = originalStatus;
+        this.originalLabels = originalLabels;
+        this.josdkContext = josdkContext;
+        this.configManager = configManager;
+        this.kubernetesClient = kubernetesClient;
+    }
 
     /**
      * @return Operator configuration for this resource.
@@ -97,14 +126,5 @@ public class FlinkStateSnapshotContext {
         }
 
         return Optional.empty();
-    }
-
-    /**
-     * Get KubernetesClient available from JOSDK Context.
-     *
-     * @return KubernetesClient.
-     */
-    public KubernetesClient getKubernetesClient() {
-        return getJosdkContext().getClient();
     }
 }

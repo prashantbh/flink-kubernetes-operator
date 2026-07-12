@@ -29,6 +29,7 @@ import org.apache.flink.kubernetes.operator.metrics.KubernetesResourceMetricGrou
 import org.apache.flink.kubernetes.operator.service.FlinkResourceContextFactory;
 import org.apache.flink.kubernetes.operator.service.FlinkService;
 
+import io.fabric8.kubernetes.client.KubernetesClient;
 import io.javaoperatorsdk.operator.api.reconciler.Context;
 
 import java.util.function.Function;
@@ -54,6 +55,24 @@ public class FlinkSessionJobContext extends FlinkResourceContext<FlinkSessionJob
                 configManager,
                 flinkServiceFactory,
                 exceptionCacheEntry);
+    }
+
+    public FlinkSessionJobContext(
+            FlinkSessionJob resource,
+            Context<?> josdkContext,
+            KubernetesResourceMetricGroup resourceMetricGroup,
+            FlinkConfigManager configManager,
+            Function<FlinkResourceContext<?>, FlinkService> flinkServiceFactory,
+            FlinkResourceContextFactory.ExceptionCacheEntry exceptionCacheEntry,
+            KubernetesClient kubernetesClient) {
+        super(
+                resource,
+                josdkContext,
+                resourceMetricGroup,
+                configManager,
+                flinkServiceFactory,
+                exceptionCacheEntry,
+                kubernetesClient);
     }
 
     @Override

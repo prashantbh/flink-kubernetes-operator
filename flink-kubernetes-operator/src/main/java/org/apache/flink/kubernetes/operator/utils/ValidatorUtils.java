@@ -69,7 +69,7 @@ public final class ValidatorUtils {
                     EventRecorder.Reason.UnsupportedFlinkVersion,
                     EventRecorder.Component.Operator,
                     "Flink version " + version + " is not supported by this operator version",
-                    ctx.getJosdkContext().getClient());
+                    ctx.getKubernetesClient());
             return false;
         }
         return true;

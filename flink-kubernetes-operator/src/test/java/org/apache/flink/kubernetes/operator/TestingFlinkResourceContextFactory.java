@@ -39,7 +39,12 @@ public class TestingFlinkResourceContextFactory extends FlinkResourceContextFact
             KubernetesOperatorMetricGroup operatorMetricGroup,
             FlinkService flinkService,
             EventRecorder eventRecorder) {
-        super(configManager, operatorMetricGroup, eventRecorder);
+        super(
+                configManager,
+                operatorMetricGroup,
+                eventRecorder,
+                false,
+                flinkService.getKubernetesClient());
         this.flinkService = flinkService;
     }
 

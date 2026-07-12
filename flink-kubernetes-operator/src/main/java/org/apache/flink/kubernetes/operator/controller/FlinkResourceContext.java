@@ -36,14 +36,12 @@ import org.apache.flink.kubernetes.operator.service.FlinkService;
 import io.fabric8.kubernetes.client.KubernetesClient;
 import io.javaoperatorsdk.operator.api.reconciler.Context;
 import lombok.Getter;
-import lombok.RequiredArgsConstructor;
 
 import javax.annotation.Nullable;
 
 import java.util.function.Function;
 
 /** Context for reconciling a Flink resource. */
-@RequiredArgsConstructor
 public abstract class FlinkResourceContext<CR extends AbstractFlinkResource<?, ?>> {
 
     @Getter private final CR resource;
@@ -51,6 +49,7 @@ public abstract class FlinkResourceContext<CR extends AbstractFlinkResource<?, ?
     @Getter private final KubernetesResourceMetricGroup resourceMetricGroup;
     protected final FlinkConfigManager configManager;
     private final Function<FlinkResourceContext<?>, FlinkService> flinkServiceFactory;
+    private final KubernetesClient kubernetesClient;
 
     @Getter private final FlinkResourceContextFactory.ExceptionCacheEntry exceptionCacheEntry;
 
@@ -58,6 +57,40 @@ public abstract class FlinkResourceContext<CR extends AbstractFlinkResource<?, ?
     private Configuration observeConfig;
     private FlinkService flinkService;
     private KubernetesJobAutoScalerContext autoScalerContext;
+
+    protected FlinkResourceContext(
+            CR resource,
+            Context<?> josdkContext,
+            KubernetesResourceMetricGroup resourceMetricGroup,
+            FlinkConfigManager configManager,
+            Function<FlinkResourceContext<?>, FlinkService> flinkServiceFactory,
+            FlinkResourceContextFactory.ExceptionCacheEntry exceptionCacheEntry) {
+        this(
+                resource,
+                josdkContext,
+                resourceMetricGroup,
+                configManager,
+                flinkServiceFactory,
+                exceptionCacheEntry,
+                josdkContext.getClient());
+    }
+
+    protected FlinkResourceContext(
+            CR resource,
+            Context<?> josdkContext,
+            KubernetesResourceMetricGroup resourceMetricGroup,
+            FlinkConfigManager configManager,
+            Function<FlinkResourceContext<?>, FlinkService> flinkServiceFactory,
+            FlinkResourceContextFactory.ExceptionCacheEntry exceptionCacheEntry,
+            KubernetesClient kubernetesClient) {
+        this.resource = resource;
+        this.josdkContext = josdkContext;
+        this.resourceMetricGroup = resourceMetricGroup;
+        this.configManager = configManager;
+        this.flinkServiceFactory = flinkServiceFactory;
+        this.exceptionCacheEntry = exceptionCacheEntry;
+        this.kubernetesClient = kubernetesClient;
+    }
 
     public KubernetesJobAutoScalerContext getJobAutoScalerContext() {
         if (autoScalerContext != null) {
@@ -156,11 +189,11 @@ public abstract class FlinkResourceContext<CR extends AbstractFlinkResource<?, ?
     }
 
     /**
-     * Get KubernetesClient available from JOSDK Context.
+     * Get the Kubernetes client used for reconciliation reads and mutations.
      *
      * @return KubernetesClient.
      */
     public KubernetesClient getKubernetesClient() {
-        return getJosdkContext().getClient();
+        return kubernetesClient;
     }
 }

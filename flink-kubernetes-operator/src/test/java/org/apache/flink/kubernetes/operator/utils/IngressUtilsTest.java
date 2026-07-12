@@ -20,14 +20,19 @@ package org.apache.flink.kubernetes.operator.utils;
 
 import org.apache.flink.configuration.Configuration;
 import org.apache.flink.kubernetes.operator.TestUtils;
+import org.apache.flink.kubernetes.operator.api.FlinkBlueGreenDeployment;
 import org.apache.flink.kubernetes.operator.api.FlinkDeployment;
+import org.apache.flink.kubernetes.operator.api.spec.FlinkBlueGreenDeploymentSpec;
 import org.apache.flink.kubernetes.operator.api.spec.IngressSpec;
+import org.apache.flink.kubernetes.operator.api.status.FlinkBlueGreenDeploymentStatus;
 import org.apache.flink.kubernetes.operator.config.FlinkConfigManager;
 import org.apache.flink.kubernetes.operator.controller.FlinkDeploymentContext;
 import org.apache.flink.kubernetes.operator.controller.FlinkResourceContext;
+import org.apache.flink.kubernetes.operator.controller.bluegreen.BlueGreenContext;
 import org.apache.flink.kubernetes.operator.exception.ReconciliationException;
 
 import io.fabric8.kubernetes.api.model.Event;
+import io.fabric8.kubernetes.api.model.ObjectMetaBuilder;
 import io.fabric8.kubernetes.api.model.networking.v1.Ingress;
 import io.fabric8.kubernetes.api.model.networking.v1.IngressRule;
 import io.fabric8.kubernetes.api.model.networking.v1.IngressTLS;
@@ -575,6 +580,55 @@ class IngressUtilsTest {
                         .withName(appCluster.getMetadata().getName())
                         .get();
         assertThat(ingressV1beta1).isNull();
+    }
+
+    @Test
+    void testBlueGreenIngressUsesReconciliationClient() {
+        var blueGreenDeployment = new FlinkBlueGreenDeployment();
+        blueGreenDeployment.setMetadata(
+                new ObjectMetaBuilder()
+                        .withName("blue-green")
+                        .withNamespace("default")
+                        .withUid("blue-green-uid")
+                        .build());
+        blueGreenDeployment.setSpec(
+                new FlinkBlueGreenDeploymentSpec(
+                        Map.of(),
+                        IngressSpec.builder()
+                                .template("{{name}}.{{namespace}}.example.com")
+                                .build(),
+                        null));
+
+        var targetDeployment = TestUtils.buildApplicationCluster();
+        targetDeployment.getMetadata().setName("active");
+        targetDeployment.getMetadata().setNamespace("default");
+        var context =
+                new BlueGreenContext(
+                        blueGreenDeployment,
+                        new FlinkBlueGreenDeploymentStatus(),
+                        new TestingJosdkContext<>(null),
+                        null,
+                        null,
+                        client);
+
+        IngressUtils.reconcileBlueGreenIngress(
+                context, true, targetDeployment, new Configuration());
+
+        var ingress =
+                IngressUtils.ingressInNetworkingV1(client)
+                        ? client.network()
+                                .v1()
+                                .ingresses()
+                                .inNamespace("default")
+                                .withName("blue-green")
+                                .get()
+                        : client.network()
+                                .v1beta1()
+                                .ingresses()
+                                .inNamespace("default")
+                                .withName("blue-green")
+                                .get();
+        assertThat(ingress).isNotNull();
     }
 
     @Test
