@@ -266,6 +266,11 @@ public class KubernetesAutoScalerStateStore
         configMapStore.flush(jobContext);
     }
 
+    @Override
+    public void invalidateLocalState(ResourceID jobKey) {
+        configMapStore.removeInfoFromCache(jobKey);
+    }
+
     @SneakyThrows
     protected static String serializeScalingHistory(
             Map<JobVertexID, SortedMap<Instant, ScalingSummary>> scalingHistory) {

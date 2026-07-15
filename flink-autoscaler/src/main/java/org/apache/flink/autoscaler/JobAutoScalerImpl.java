@@ -118,6 +118,13 @@ public class JobAutoScalerImpl<KEY, Context extends JobAutoScalerContext<KEY>>
     }
 
     @Override
+    public void invalidateLocalState(KEY jobKey) {
+        metricsCollector.cleanup(jobKey);
+        lastEvaluatedMetrics.remove(jobKey);
+        stateStore.invalidateLocalState(jobKey);
+    }
+
+    @Override
     public void cleanup(Context ctx) {
         LOG.info("Cleaning up autoscaling meta data");
         metricsCollector.cleanup(ctx.getJobKey());

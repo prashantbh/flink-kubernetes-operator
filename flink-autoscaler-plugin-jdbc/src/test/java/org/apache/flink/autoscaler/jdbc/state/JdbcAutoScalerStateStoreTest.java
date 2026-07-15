@@ -27,6 +27,7 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.time.Instant;
+import java.util.Map;
 import java.util.TreeMap;
 
 import static org.apache.flink.autoscaler.TestingAutoscalerUtils.createDefaultJobAutoScalerContext;
@@ -98,5 +99,24 @@ class JdbcAutoScalerStateStoreTest
                         jdbcStateStore.getSerializedState(
                                 ctx.getJobKey().toString(), StateType.SCALING_HISTORY))
                 .isEmpty();
+    }
+
+    @Test
+    void testInvalidateLocalStateReloadsFreshJdbcState() throws Exception {
+        var initialOverrides = Map.of("vertex", "1");
+        var updatedOverrides = Map.of("vertex", "2");
+        stateStore.storeParallelismOverrides(ctx, initialOverrides);
+        stateStore.flush(ctx);
+        assertThat(stateStore.getParallelismOverrides(ctx)).isEqualTo(initialOverrides);
+
+        var writer = createPhysicalAutoScalerStateStore();
+        writer.storeParallelismOverrides(ctx, updatedOverrides);
+        writer.flush(ctx);
+
+        assertThat(stateStore.getParallelismOverrides(ctx)).isEqualTo(initialOverrides);
+
+        stateStore.invalidateLocalState(ctx.getJobKey());
+
+        assertThat(stateStore.getParallelismOverrides(ctx)).isEqualTo(updatedOverrides);
     }
 }

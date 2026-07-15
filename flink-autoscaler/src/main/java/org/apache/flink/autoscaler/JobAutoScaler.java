@@ -37,6 +37,14 @@ public interface JobAutoScaler<KEY, Context extends JobAutoScalerContext<KEY>> {
     void scale(Context context) throws Exception;
 
     /**
+     * Invalidates replica-local state for the provided job without modifying durable autoscaler
+     * state.
+     *
+     * @param jobKey Job key whose local state should be reloaded.
+     */
+    default void invalidateLocalState(KEY jobKey) {}
+
+    /**
      * Called when the job is deleted.
      *
      * @param context Job context.

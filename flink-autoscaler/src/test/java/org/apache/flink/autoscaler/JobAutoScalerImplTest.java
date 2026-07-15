@@ -23,6 +23,7 @@ import org.apache.flink.autoscaler.event.TestingEventCollector;
 import org.apache.flink.autoscaler.exceptions.NotReadyException;
 import org.apache.flink.autoscaler.metrics.AutoscalerFlinkMetrics;
 import org.apache.flink.autoscaler.metrics.CollectedMetrics;
+import org.apache.flink.autoscaler.metrics.EvaluatedMetrics;
 import org.apache.flink.autoscaler.metrics.ScalingMetric;
 import org.apache.flink.autoscaler.metrics.TestMetrics;
 import org.apache.flink.autoscaler.realizer.ScalingRealizer;
@@ -54,6 +55,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static java.util.Map.entry;
 import static org.apache.flink.autoscaler.TestingAutoscalerUtils.createDefaultJobAutoScalerContext;
@@ -81,6 +83,38 @@ public class JobAutoScalerImplTest {
         scalingRealizer = new TestingScalingRealizer<>();
         eventCollector = new TestingEventCollector<>();
         stateStore = new InMemoryAutoScalerStateStore<>();
+    }
+
+    @Test
+    void testInvalidateLocalStateClearsReplicaCaches() {
+        var invalidatedStateStore = new AtomicBoolean();
+        stateStore =
+                new InMemoryAutoScalerStateStore<>() {
+                    @Override
+                    public void invalidateLocalState(JobID jobKey) {
+                        invalidatedStateStore.set(true);
+                    }
+                };
+        var metricsCollector =
+                new TestingMetricsCollector<JobID, JobAutoScalerContext<JobID>>(
+                        new JobTopology(Collections.emptySet()));
+        var jobKey = context.getJobKey();
+        metricsCollector.getHistories().put(jobKey, new TreeMap<>());
+        metricsCollector.getAvailableVertexMetricNames().put(jobKey, new HashMap<>());
+        metricsCollector.jobsWithGcMetrics.put(jobKey, true);
+
+        var autoscaler =
+                new JobAutoScalerImpl<>(
+                        metricsCollector, null, null, eventCollector, scalingRealizer, stateStore);
+        autoscaler.lastEvaluatedMetrics.put(jobKey, new EvaluatedMetrics(Map.of(), Map.of()));
+
+        autoscaler.invalidateLocalState(jobKey);
+
+        assertThat(metricsCollector.getHistories()).doesNotContainKey(jobKey);
+        assertThat(metricsCollector.getAvailableVertexMetricNames()).doesNotContainKey(jobKey);
+        assertThat(metricsCollector.jobsWithGcMetrics).doesNotContainKey(jobKey);
+        assertThat(autoscaler.lastEvaluatedMetrics).doesNotContainKey(jobKey);
+        assertThat(invalidatedStateStore).isTrue();
     }
 
     @Test

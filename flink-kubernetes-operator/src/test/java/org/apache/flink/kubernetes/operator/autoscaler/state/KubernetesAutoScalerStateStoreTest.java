@@ -127,6 +127,27 @@ public class KubernetesAutoScalerStateStoreTest
     }
 
     @Test
+    void testInvalidateLocalStateReloadsFreshConfigMapState() throws Exception {
+        var initialOverrides = Map.of("vertex", "1");
+        var updatedOverrides = Map.of("vertex", "2");
+        stateStore.storeParallelismOverrides(ctx, initialOverrides);
+        stateStore.flush(ctx);
+        assertThat(stateStore.getParallelismOverrides(ctx)).isEqualTo(initialOverrides);
+        assertThat(configMapStore.getCache()).containsKey(ctx.getJobKey());
+
+        var writer = createPhysicalAutoScalerStateStore();
+        writer.storeParallelismOverrides(ctx, updatedOverrides);
+        writer.flush(ctx);
+
+        assertThat(stateStore.getParallelismOverrides(ctx)).isEqualTo(initialOverrides);
+
+        stateStore.invalidateLocalState(ctx.getJobKey());
+
+        assertThat(configMapStore.getCache()).doesNotContainKey(ctx.getJobKey());
+        assertThat(stateStore.getParallelismOverrides(ctx)).isEqualTo(updatedOverrides);
+    }
+
+    @Test
     void testMetricsTrimming() throws Exception {
         var v1 = new JobVertexID();
         Random rnd = new Random();

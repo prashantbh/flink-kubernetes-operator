@@ -18,10 +18,12 @@
 
 package org.apache.flink.kubernetes.operator.sharding;
 
+import io.fabric8.kubernetes.api.model.HasMetadata;
 import io.fabric8.kubernetes.client.KubernetesClient;
 
 import java.time.Duration;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
 
 /** Lifecycle for active-active reconciliation sharding on one operator replica. */
 public class ReconciliationShardingRuntime implements AutoCloseable {
@@ -38,7 +40,9 @@ public class ReconciliationShardingRuntime implements AutoCloseable {
     public static ReconciliationShardingRuntime create(
             KubernetesClient client,
             ReconciliationShardingConfiguration configuration,
-            Consumer<ShardOwnershipChange> ownershipChangeListener) {
+            Consumer<ShardOwnershipChange> ownershipChangeListener,
+            Predicate<HasMetadata> ownershipAcquisitionListener,
+            Consumer<ShardOwnershipLoss> ownershipLossListener) {
         ReplicaIdentity identity = ReplicaIdentity.fromEnvironment();
         KubernetesReplicaMembership membership =
                 new KubernetesReplicaMembership(client, identity, configuration.getLeaseDuration());
@@ -49,6 +53,8 @@ public class ReconciliationShardingRuntime implements AutoCloseable {
                         identity.getReplicaId(),
                         assignmentStore,
                         ownershipChangeListener,
+                        ownershipAcquisitionListener,
+                        ownershipLossListener,
                         membership::publishDrainedGeneration);
         ownershipManager.setAssignmentDeletionListener(membership::markDraining);
         membership.setLeaseLostListener(ownershipManager::fence);

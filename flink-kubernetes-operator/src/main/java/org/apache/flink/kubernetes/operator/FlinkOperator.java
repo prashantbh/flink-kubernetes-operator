@@ -18,6 +18,7 @@
 package org.apache.flink.kubernetes.operator;
 
 import org.apache.flink.annotation.VisibleForTesting;
+import org.apache.flink.autoscaler.JobAutoScaler;
 import org.apache.flink.configuration.Configuration;
 import org.apache.flink.core.fs.FileSystem;
 import org.apache.flink.core.plugin.PluginManager;
@@ -27,6 +28,7 @@ import org.apache.flink.kubernetes.operator.api.FlinkSessionJob;
 import org.apache.flink.kubernetes.operator.api.FlinkStateSnapshot;
 import org.apache.flink.kubernetes.operator.api.listener.FlinkResourceListener;
 import org.apache.flink.kubernetes.operator.autoscaler.AutoscalerFactory;
+import org.apache.flink.kubernetes.operator.autoscaler.KubernetesJobAutoScalerContext;
 import org.apache.flink.kubernetes.operator.config.FlinkConfigManager;
 import org.apache.flink.kubernetes.operator.config.FlinkOperatorConfiguration;
 import org.apache.flink.kubernetes.operator.config.KubernetesOperatorConfigOptions;
@@ -57,6 +59,7 @@ import org.apache.flink.kubernetes.operator.sharding.ReconciliationShardingConfi
 import org.apache.flink.kubernetes.operator.sharding.ReconciliationShardingRuntime;
 import org.apache.flink.kubernetes.operator.sharding.ResourceOwnership;
 import org.apache.flink.kubernetes.operator.sharding.ShardOwnershipChange;
+import org.apache.flink.kubernetes.operator.sharding.ShardOwnershipLoss;
 import org.apache.flink.kubernetes.operator.utils.EnvUtils;
 import org.apache.flink.kubernetes.operator.utils.EventRecorder;
 import org.apache.flink.kubernetes.operator.utils.KubernetesClientUtils;
@@ -64,12 +67,14 @@ import org.apache.flink.kubernetes.operator.utils.StatusRecorder;
 import org.apache.flink.kubernetes.operator.utils.ValidatorUtils;
 import org.apache.flink.kubernetes.operator.validation.FlinkResourceValidator;
 
+import io.fabric8.kubernetes.api.model.HasMetadata;
 import io.fabric8.kubernetes.client.KubernetesClient;
 import io.javaoperatorsdk.operator.Operator;
 import io.javaoperatorsdk.operator.RegisteredController;
 import io.javaoperatorsdk.operator.api.config.ConfigurationServiceOverrider;
 import io.javaoperatorsdk.operator.api.config.ControllerConfigurationOverrider;
 import io.javaoperatorsdk.operator.processing.Controller;
+import io.javaoperatorsdk.operator.processing.event.ResourceID;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -107,6 +112,12 @@ public class FlinkOperator {
     private final ResourceOwnership resourceOwnership;
     @Nullable private final ReconciliationShardingRuntime shardingRuntime;
     @Nullable private final KubernetesMutationFencing mutationFencing;
+
+    @Nullable
+    private volatile JobAutoScaler<ResourceID, KubernetesJobAutoScalerContext> deploymentAutoscaler;
+
+    @Nullable
+    private volatile JobAutoScaler<ResourceID, KubernetesJobAutoScalerContext> sessionJobAutoscaler;
 
     public FlinkOperator(@Nullable Configuration conf) {
         this(conf, null, null, false);
@@ -184,7 +195,9 @@ public class FlinkOperator {
                         ReconciliationShardingRuntime.create(
                                 this.client,
                                 shardingConfiguration,
-                                this::enqueueNewlyOwnedResources);
+                                this::enqueueNewlyOwnedResources,
+                                this::invalidateAutoscalerLocalState,
+                                this::invalidateLostResources);
                 this.resourceOwnership = this.shardingRuntime.getResourceOwnership();
             }
         } else {
@@ -268,10 +281,11 @@ public class FlinkOperator {
         var statusRecorder = StatusRecorder.create(reconciliationClient, metricManager, listeners);
         var clusterResourceManager =
                 ClusterResourceManager.of(configManager.getDefaultConfig(), reconciliationClient);
-        var autoscaler =
+        deploymentAutoscaler =
                 AutoscalerFactory.create(
                         reconciliationClient, eventRecorder, clusterResourceManager);
-        var reconcilerFactory = new ReconcilerFactory(eventRecorder, statusRecorder, autoscaler);
+        var reconcilerFactory =
+                new ReconcilerFactory(eventRecorder, statusRecorder, deploymentAutoscaler);
         var observerFactory = new FlinkDeploymentObserverFactory(eventRecorder);
         var canaryResourceManager =
                 new CanaryResourceManager<FlinkDeployment>(configManager, resourceOwnership);
@@ -298,8 +312,9 @@ public class FlinkOperator {
         var metricManager =
                 MetricManager.createFlinkSessionJobMetricManager(baseConfig, metricGroup);
         var statusRecorder = StatusRecorder.create(reconciliationClient, metricManager, listeners);
-        var autoscaler = AutoscalerFactory.create(reconciliationClient, eventRecorder, null);
-        var reconciler = new SessionJobReconciler(eventRecorder, statusRecorder, autoscaler);
+        sessionJobAutoscaler = AutoscalerFactory.create(reconciliationClient, eventRecorder, null);
+        var reconciler =
+                new SessionJobReconciler(eventRecorder, statusRecorder, sessionJobAutoscaler);
         var observer = new FlinkSessionJobObserver(eventRecorder);
         var canaryResourceManager =
                 new CanaryResourceManager<FlinkSessionJob>(configManager, resourceOwnership);
@@ -391,6 +406,50 @@ public class FlinkOperator {
                                 registeredController.getClass().getName());
                     }
                 });
+    }
+
+    private boolean invalidateAutoscalerLocalState(HasMetadata resource) {
+        return invalidateAutoscalerLocalState(resource, deploymentAutoscaler, sessionJobAutoscaler);
+    }
+
+    @VisibleForTesting
+    static boolean invalidateAutoscalerLocalState(
+            HasMetadata resource,
+            @Nullable
+                    JobAutoScaler<ResourceID, KubernetesJobAutoScalerContext> deploymentAutoscaler,
+            @Nullable
+                    JobAutoScaler<ResourceID, KubernetesJobAutoScalerContext>
+                            sessionJobAutoscaler) {
+        JobAutoScaler<ResourceID, KubernetesJobAutoScalerContext> autoscaler = null;
+        if (resource instanceof FlinkDeployment) {
+            autoscaler = deploymentAutoscaler;
+        } else if (resource instanceof FlinkSessionJob) {
+            autoscaler = sessionJobAutoscaler;
+        }
+        if (autoscaler != null) {
+            autoscaler.invalidateLocalState(ResourceID.fromResource(resource));
+            return true;
+        }
+        return false;
+    }
+
+    private void invalidateLostResources(ShardOwnershipLoss ownershipLoss) {
+        registeredControllers.forEach(
+                registeredController -> {
+                    if (registeredController instanceof Controller<?>) {
+                        invalidateLostResources(
+                                (Controller<?>) registeredController, ownershipLoss);
+                    }
+                });
+    }
+
+    private <P extends HasMetadata> void invalidateLostResources(
+            Controller<P> controller, ShardOwnershipLoss ownershipLoss) {
+        controller
+                .eventSourceContext()
+                .getPrimaryCache()
+                .list(ownershipLoss::includes)
+                .forEach(this::invalidateAutoscalerLocalState);
     }
 
     public void run() {

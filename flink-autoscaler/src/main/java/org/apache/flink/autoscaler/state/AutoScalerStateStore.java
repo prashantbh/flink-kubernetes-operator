@@ -94,4 +94,9 @@ public interface AutoScalerStateStore<KEY, Context extends JobAutoScalerContext<
      * was changed through this interface.
      */
     void flush(Context jobContext) throws Exception;
+
+    /**
+     * Invalidates replica-local cached state for the provided job without modifying durable state.
+     */
+    default void invalidateLocalState(KEY jobKey) {}
 }

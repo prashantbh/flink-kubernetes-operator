@@ -19,7 +19,9 @@
 package org.apache.flink.kubernetes.operator.sharding;
 
 import org.apache.flink.kubernetes.operator.api.FlinkDeployment;
+import org.apache.flink.kubernetes.operator.api.FlinkSessionJob;
 
+import io.fabric8.kubernetes.api.model.HasMetadata;
 import io.fabric8.kubernetes.api.model.ObjectMetaBuilder;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -67,6 +69,166 @@ class ShardOwnershipManagerTest {
 
         assertThat(manager.isOwner(shardOne)).isTrue();
         assertThat(changes.get(1).getAcquiredShards()).containsExactly(1);
+    }
+
+    @Test
+    void testAcquireInvalidatesLocalStateOncePerOwnershipEpoch() {
+        var invalidatedResources = new ArrayList<FlinkDeployment>();
+        var ownershipLosses = new ArrayList<ShardOwnershipLoss>();
+        var manager =
+                new ShardOwnershipManager(
+                        REPLICA_ID,
+                        null,
+                        ignored -> {},
+                        resource -> invalidatedResources.add((FlinkDeployment) resource),
+                        ownershipLosses::add,
+                        ignored -> {});
+        FlinkDeployment resource = resourceForShard(0, 2);
+
+        manager.updateAssignment(
+                stable(new ShardAssignment(1, 2, Map.of(0, REPLICA_ID, 1, "replica-2"))));
+        manager.acquire(resource).close();
+        manager.acquire(resource).close();
+
+        assertThat(invalidatedResources).containsExactly(resource);
+
+        manager.updateAssignment(
+                stable(new ShardAssignment(2, 2, Map.of(0, "replica-2", 1, REPLICA_ID))));
+
+        assertThat(ownershipLosses)
+                .singleElement()
+                .satisfies(loss -> assertThat(loss.includes(resource)).isTrue());
+
+        manager.updateAssignment(
+                stable(new ShardAssignment(3, 2, Map.of(0, REPLICA_ID, 1, "replica-2"))));
+        manager.acquire(resource).close();
+
+        assertThat(invalidatedResources).containsExactly(resource, resource);
+        manager.close();
+    }
+
+    @Test
+    void testAcquireInvalidationDistinguishesResourceTypeAndUid() {
+        var invalidatedResources = new ArrayList<HasMetadata>();
+        var manager =
+                new ShardOwnershipManager(
+                        REPLICA_ID,
+                        null,
+                        ignored -> {},
+                        invalidatedResources::add,
+                        ignored -> {},
+                        ignored -> {});
+        FlinkDeployment deployment = resourceForShard(0, 2);
+        deployment.getMetadata().setUid("deployment-uid-1");
+        FlinkSessionJob sessionJob = new FlinkSessionJob();
+        sessionJob.setMetadata(
+                new ObjectMetaBuilder()
+                        .withNamespace(deployment.getMetadata().getNamespace())
+                        .withName(deployment.getMetadata().getName())
+                        .withUid("session-job-uid")
+                        .build());
+        FlinkDeployment recreatedDeployment = new FlinkDeployment();
+        recreatedDeployment.setMetadata(
+                new ObjectMetaBuilder()
+                        .withNamespace(deployment.getMetadata().getNamespace())
+                        .withName(deployment.getMetadata().getName())
+                        .withUid("deployment-uid-2")
+                        .build());
+        manager.updateAssignment(
+                stable(new ShardAssignment(1, 2, Map.of(0, REPLICA_ID, 1, "replica-2"))));
+
+        manager.acquire(deployment).close();
+        manager.acquire(sessionJob).close();
+        manager.acquire(recreatedDeployment).close();
+        manager.acquire(recreatedDeployment).close();
+
+        assertThat(invalidatedResources)
+                .containsExactly(deployment, sessionJob, recreatedDeployment);
+        manager.close();
+    }
+
+    @Test
+    void testGenerationGapReloadsStillOwnedResource() {
+        var invalidatedResources = new ArrayList<FlinkDeployment>();
+        var manager =
+                new ShardOwnershipManager(
+                        REPLICA_ID,
+                        null,
+                        ignored -> {},
+                        resource -> invalidatedResources.add((FlinkDeployment) resource),
+                        ignored -> {},
+                        ignored -> {});
+        FlinkDeployment resource = resourceForShard(0, 2);
+        Map<Integer, String> owners = Map.of(0, REPLICA_ID, 1, "replica-2");
+
+        manager.updateAssignment(stable(new ShardAssignment(1, 2, owners)));
+        manager.acquire(resource).close();
+        manager.updateAssignment(stable(new ShardAssignment(3, 2, owners)));
+        manager.acquire(resource).close();
+
+        assertThat(invalidatedResources).containsExactly(resource, resource);
+        manager.close();
+    }
+
+    @Test
+    void testFailedLocalInvalidationRejectsAcquisitionUntilRetry() {
+        var attempts = new AtomicInteger();
+        var manager =
+                new ShardOwnershipManager(
+                        REPLICA_ID,
+                        null,
+                        ignored -> {},
+                        ignored -> {
+                            if (attempts.incrementAndGet() == 1) {
+                                throw new IllegalStateException("invalidation failed");
+                            }
+                            return true;
+                        },
+                        ignored -> {},
+                        ignored -> {});
+        FlinkDeployment resource = resourceForShard(0, 2);
+        manager.updateAssignment(
+                stable(new ShardAssignment(1, 2, Map.of(0, REPLICA_ID, 1, "replica-2"))));
+
+        assertThatThrownBy(() -> manager.acquire(resource))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("invalidation failed");
+
+        manager.acquire(resource).close();
+        assertThat(attempts).hasValue(2);
+        manager.close();
+    }
+
+    @Test
+    void testGracefulLossInvalidatesOnlyAfterTransferCommit() {
+        var ownershipLosses = new ArrayList<ShardOwnershipLoss>();
+        var manager =
+                new ShardOwnershipManager(
+                        REPLICA_ID,
+                        null,
+                        ignored -> {},
+                        ignored -> false,
+                        ownershipLosses::add,
+                        ignored -> {});
+        var assignment = new ShardAssignment(1, 2, Map.of(0, REPLICA_ID, 1, "replica-2"));
+        FlinkDeployment resource = resourceForShard(0, 2);
+        manager.updateAssignment(stable(assignment));
+
+        manager.updateAssignment(
+                Optional.of(
+                        new ShardAssignmentState(
+                                assignment,
+                                new ShardTransferPlan(2, Map.of(0, "replica-2", 1, "replica-2")))));
+
+        assertThat(ownershipLosses).isEmpty();
+
+        manager.updateAssignment(
+                stable(new ShardAssignment(2, 2, Map.of(0, "replica-2", 1, "replica-2"))));
+
+        assertThat(ownershipLosses)
+                .singleElement()
+                .satisfies(loss -> assertThat(loss.includes(resource)).isTrue());
+        manager.close();
     }
 
     @Test
@@ -455,7 +617,15 @@ class ShardOwnershipManagerTest {
 
     @Test
     void testFenceInvalidatesInflightGuard() {
-        var manager = new ShardOwnershipManager(REPLICA_ID, null, ignored -> {});
+        var ownershipLosses = new ArrayList<ShardOwnershipLoss>();
+        var manager =
+                new ShardOwnershipManager(
+                        REPLICA_ID,
+                        null,
+                        ignored -> {},
+                        ignored -> false,
+                        ownershipLosses::add,
+                        ignored -> {});
         var assignment = new ShardAssignment(1, 2, Map.of(0, REPLICA_ID, 1, "replica-2"));
         FlinkDeployment resource = resourceForShard(0, 2);
         manager.updateAssignment(stable(assignment));
@@ -465,6 +635,9 @@ class ShardOwnershipManagerTest {
 
         assertThat(guard.isValid()).isFalse();
         assertThatThrownBy(guard::validate).isInstanceOf(StaleShardOwnershipException.class);
+        assertThat(ownershipLosses)
+                .singleElement()
+                .satisfies(loss -> assertThat(loss.includes(resource)).isTrue());
         guard.close();
     }
 
@@ -488,8 +661,17 @@ class ShardOwnershipManagerTest {
     @Test
     void testAssignmentDeletionTriggersTerminalListenerOnce() {
         var deletionCount = new AtomicInteger();
-        var manager = new ShardOwnershipManager(REPLICA_ID, null, ignored -> {});
+        var ownershipLosses = new ArrayList<ShardOwnershipLoss>();
+        var manager =
+                new ShardOwnershipManager(
+                        REPLICA_ID,
+                        null,
+                        ignored -> {},
+                        ignored -> false,
+                        ownershipLosses::add,
+                        ignored -> {});
         manager.setAssignmentDeletionListener(deletionCount::incrementAndGet);
+        FlinkDeployment resource = resourceForShard(0, 2);
         manager.updateAssignment(
                 stable(new ShardAssignment(1, 2, Map.of(0, REPLICA_ID, 1, "replica-2"))));
 
@@ -497,6 +679,9 @@ class ShardOwnershipManagerTest {
         manager.updateAssignment(Optional.empty());
 
         assertThat(deletionCount).hasValue(1);
+        assertThat(ownershipLosses)
+                .singleElement()
+                .satisfies(loss -> assertThat(loss.includes(resource)).isTrue());
     }
 
     @Test

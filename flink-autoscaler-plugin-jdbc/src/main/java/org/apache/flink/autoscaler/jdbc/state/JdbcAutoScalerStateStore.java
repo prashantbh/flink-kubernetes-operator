@@ -256,6 +256,11 @@ public class JdbcAutoScalerStateStore<KEY, Context extends JobAutoScalerContext<
         jdbcStateStore.flush(getSerializeKey(jobContext));
     }
 
+    @Override
+    public void invalidateLocalState(KEY jobKey) {
+        jdbcStateStore.removeInfoFromCache(getSerializeKey(jobKey));
+    }
+
     private String getSerializeKey(Context jobContext) {
         return getSerializeKey(jobContext.getJobKey());
     }

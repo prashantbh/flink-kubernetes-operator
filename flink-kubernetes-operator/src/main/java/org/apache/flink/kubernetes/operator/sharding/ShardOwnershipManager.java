@@ -23,6 +23,8 @@ import org.apache.flink.util.concurrent.ExecutorThreadFactory;
 import io.fabric8.kubernetes.api.model.ConfigMap;
 import io.fabric8.kubernetes.api.model.HasMetadata;
 import io.fabric8.kubernetes.client.informers.SharedIndexInformer;
+import io.javaoperatorsdk.operator.processing.event.ResourceID;
+import lombok.Value;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -38,6 +40,7 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.function.LongConsumer;
+import java.util.function.Predicate;
 
 /** Watches shard assignments and exposes the local replica's current ownership. */
 public class ShardOwnershipManager implements ResourceOwnership, AutoCloseable {
@@ -48,6 +51,8 @@ public class ShardOwnershipManager implements ResourceOwnership, AutoCloseable {
     private final String replicaId;
     private final KubernetesShardAssignmentStore assignmentStore;
     private final Consumer<ShardOwnershipChange> ownershipChangeListener;
+    private final Predicate<HasMetadata> ownershipAcquisitionListener;
+    private final Consumer<ShardOwnershipLoss> ownershipLossListener;
     private final LongConsumer drainedGenerationPublisher;
     private final ScheduledExecutorService retryExecutor;
     private final boolean shutdownRetryExecutor;
@@ -57,6 +62,8 @@ public class ShardOwnershipManager implements ResourceOwnership, AutoCloseable {
     private Runnable assignmentDeletionListener = () -> {};
     private final Map<Integer, Long> shardEpochs = new HashMap<>();
     private final Map<Integer, Integer> inFlightReconciliations = new HashMap<>();
+    private final Map<PreparedResourceKey, PreparedResourceEpoch> preparedResourceEpochs =
+            new HashMap<>();
     private Set<Integer> outgoingShards = Set.of();
     private long outgoingGeneration;
     private long publishedDrainedGeneration;
@@ -73,7 +80,13 @@ public class ShardOwnershipManager implements ResourceOwnership, AutoCloseable {
             String replicaId,
             KubernetesShardAssignmentStore assignmentStore,
             Consumer<ShardOwnershipChange> ownershipChangeListener) {
-        this(replicaId, assignmentStore, ownershipChangeListener, ignored -> {});
+        this(
+                replicaId,
+                assignmentStore,
+                ownershipChangeListener,
+                ignored -> false,
+                ignored -> {},
+                ignored -> {});
     }
 
     public ShardOwnershipManager(
@@ -85,6 +98,24 @@ public class ShardOwnershipManager implements ResourceOwnership, AutoCloseable {
                 replicaId,
                 assignmentStore,
                 ownershipChangeListener,
+                ignored -> false,
+                ignored -> {},
+                drainedGenerationPublisher);
+    }
+
+    public ShardOwnershipManager(
+            String replicaId,
+            KubernetesShardAssignmentStore assignmentStore,
+            Consumer<ShardOwnershipChange> ownershipChangeListener,
+            Predicate<HasMetadata> ownershipAcquisitionListener,
+            Consumer<ShardOwnershipLoss> ownershipLossListener,
+            LongConsumer drainedGenerationPublisher) {
+        this(
+                replicaId,
+                assignmentStore,
+                ownershipChangeListener,
+                ownershipAcquisitionListener,
+                ownershipLossListener,
                 drainedGenerationPublisher,
                 Executors.newSingleThreadScheduledExecutor(
                         new ExecutorThreadFactory("reconciliation-sharding-ownership")),
@@ -103,6 +134,8 @@ public class ShardOwnershipManager implements ResourceOwnership, AutoCloseable {
                 replicaId,
                 assignmentStore,
                 ownershipChangeListener,
+                ignored -> false,
+                ignored -> {},
                 ignored -> {},
                 retryExecutor,
                 shutdownRetryExecutor,
@@ -113,6 +146,8 @@ public class ShardOwnershipManager implements ResourceOwnership, AutoCloseable {
             String replicaId,
             KubernetesShardAssignmentStore assignmentStore,
             Consumer<ShardOwnershipChange> ownershipChangeListener,
+            Predicate<HasMetadata> ownershipAcquisitionListener,
+            Consumer<ShardOwnershipLoss> ownershipLossListener,
             LongConsumer drainedGenerationPublisher,
             ScheduledExecutorService retryExecutor,
             boolean shutdownRetryExecutor,
@@ -120,6 +155,8 @@ public class ShardOwnershipManager implements ResourceOwnership, AutoCloseable {
         this.replicaId = replicaId;
         this.assignmentStore = assignmentStore;
         this.ownershipChangeListener = ownershipChangeListener;
+        this.ownershipAcquisitionListener = ownershipAcquisitionListener;
+        this.ownershipLossListener = ownershipLossListener;
         this.drainedGenerationPublisher = drainedGenerationPublisher;
         this.retryExecutor = retryExecutor;
         this.shutdownRetryExecutor = shutdownRetryExecutor;
@@ -162,20 +199,33 @@ public class ShardOwnershipManager implements ResourceOwnership, AutoCloseable {
         if (closed || fenced || state == null || shard < 0 || !isAdmitted(state, shard)) {
             return ReconciliationGuard.REJECTED;
         }
+        long shardEpoch = shardEpochs.getOrDefault(shard, 0L);
+        ResourceID resourceID = ResourceID.fromResource(resource);
+        PreparedResourceKey preparationKey =
+                new PreparedResourceKey(resource.getApiVersion(), resource.getKind(), resourceID);
+        PreparedResourceEpoch preparationEpoch =
+                new PreparedResourceEpoch(resource.getMetadata().getUid(), shardEpoch);
+        if (!preparationEpoch.equals(preparedResourceEpochs.get(preparationKey))) {
+            if (ownershipAcquisitionListener.test(resource)) {
+                preparedResourceEpochs.put(preparationKey, preparationEpoch);
+            }
+        }
         inFlightReconciliations.merge(shard, 1, Integer::sum);
-        return ReconciliationMutationGuard.activate(
-                new ManagedGuard(shard, shardEpochs.getOrDefault(shard, 0L)));
+        return ReconciliationMutationGuard.activate(new ManagedGuard(shard, shardEpoch));
     }
 
     void updateAssignment(Optional<ShardAssignmentState> update) {
         if (update.isEmpty()) {
             boolean notifyDeletion;
+            ShardOwnershipLoss ownershipLoss;
             synchronized (this) {
                 notifyDeletion = !closed && !fenced;
+                ownershipLoss = notifyDeletion ? allCurrentOwnershipLoss() : null;
                 if (notifyDeletion) {
-                    fence();
+                    fenceLocked();
                 }
             }
+            notifyOwnershipLoss(ownershipLoss);
             if (notifyDeletion) {
                 assignmentDeletionListener.run();
             }
@@ -183,10 +233,23 @@ public class ShardOwnershipManager implements ResourceOwnership, AutoCloseable {
         }
         Long drainedGeneration;
         boolean deliverOwnershipChange;
+        ShardOwnershipLoss ownershipLoss;
         synchronized (this) {
+            ShardAssignment previousAssignment =
+                    currentState == null ? null : currentState.getAssignment();
             drainedGeneration = updateAssignmentLocked(update);
+            ownershipLoss =
+                    ownershipLoss(
+                            previousAssignment,
+                            currentState == null ? null : currentState.getAssignment());
+            if (ownershipLoss != null) {
+                preparedResourceEpochs
+                        .keySet()
+                        .removeIf(key -> ownershipLoss.includes(key.getResourceID()));
+            }
             deliverOwnershipChange = pendingOwnershipChange != null && retryFuture == null;
         }
+        notifyOwnershipLoss(ownershipLoss);
         if (drainedGeneration != null) {
             drainedGenerationPublisher.accept(drainedGeneration);
         }
@@ -314,14 +377,24 @@ public class ShardOwnershipManager implements ResourceOwnership, AutoCloseable {
         }
     }
 
-    public synchronized void fence() {
+    public void fence() {
+        ShardOwnershipLoss ownershipLoss;
+        synchronized (this) {
+            ownershipLoss = !closed && !fenced ? allCurrentOwnershipLoss() : null;
+            fenceLocked();
+        }
+        notifyOwnershipLoss(ownershipLoss);
+    }
+
+    private void fenceLocked() {
         fenced = true;
         clearAssignment();
     }
 
-    private synchronized void clearAssignment() {
+    private void clearAssignment() {
         currentState = null;
         shardEpochs.clear();
+        preparedResourceEpochs.clear();
         outgoingShards = Set.of();
         outgoingGeneration = 0;
         clearPendingOwnershipChange();
@@ -474,10 +547,61 @@ public class ShardOwnershipManager implements ResourceOwnership, AutoCloseable {
                 + (state.getTransferPlan() == null ? 0 : 1);
     }
 
+    private ShardOwnershipLoss allCurrentOwnershipLoss() {
+        ShardAssignmentState state = currentState;
+        if (state == null) {
+            return null;
+        }
+        Set<Integer> lostShards = state.getAssignment().shardsOwnedBy(replicaId);
+        return lostShards.isEmpty()
+                ? null
+                : new ShardOwnershipLoss(state.getAssignment(), Set.copyOf(lostShards));
+    }
+
+    private ShardOwnershipLoss ownershipLoss(
+            ShardAssignment previousAssignment, ShardAssignment nextAssignment) {
+        if (previousAssignment == null || previousAssignment == nextAssignment) {
+            return null;
+        }
+        Set<Integer> lostShards = new HashSet<>(previousAssignment.shardsOwnedBy(replicaId));
+        if (nextAssignment != null
+                && previousAssignment.getLogicalShardCount()
+                        == nextAssignment.getLogicalShardCount()) {
+            lostShards.removeAll(nextAssignment.shardsOwnedBy(replicaId));
+        }
+        return lostShards.isEmpty()
+                ? null
+                : new ShardOwnershipLoss(previousAssignment, Set.copyOf(lostShards));
+    }
+
+    private void notifyOwnershipLoss(ShardOwnershipLoss ownershipLoss) {
+        if (ownershipLoss == null) {
+            return;
+        }
+        try {
+            ownershipLossListener.accept(ownershipLoss);
+        } catch (RuntimeException listenerFailure) {
+            LOG.warn("Failed to invalidate resources from lost shards.", listenerFailure);
+        }
+    }
+
+    @Value
+    private static class PreparedResourceKey {
+        String apiVersion;
+        String kind;
+        ResourceID resourceID;
+    }
+
+    @Value
+    private static class PreparedResourceEpoch {
+        String uid;
+        long shardEpoch;
+    }
+
     @Override
     public synchronized void close() {
         closed = true;
-        fence();
+        fenceLocked();
         try {
             if (assignmentInformer != null) {
                 assignmentInformer.stop();
