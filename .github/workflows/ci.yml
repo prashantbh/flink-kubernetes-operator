@@ -196,6 +196,14 @@ jobs:
       namespace: "flink"
       create-namespace: true
       mode: ${{ matrix.mode }}
+  e2e_active_active:
+    name: Active-active reconciliation test
+    needs: e2e_smoke_test
+    uses: ./.github/workflows/e2e.yaml
+    with:
+      java-version: 17
+      flink-version: "v1_20"
+      test: test_active_active_reconciliation.sh
   e2e_ci:
     needs: e2e_smoke_test
     strategy:
